@@ -497,6 +497,15 @@ fn test_a_message_bigger_than_the_server_takes() -> ! {
   nc.close()
 }
 
+// Waits (up to 5 s) until the subscription dropped `n` messages: the flush
+// says the server sent them, not that this program read them yet.
+fn dropped_at_least(sub: nats.Sub, n: Int) {
+  let until = time.now_ms() + 5_000
+  while sub.pending().dropped < n and time.now_ms() < until {
+    time.sleep(10)
+  }
+}
+
 fn test_a_slow_subscription_drops_past_its_limits() -> ! {
   let nc = main_server()
   let events = nc.events()
@@ -507,7 +516,7 @@ fn test_a_slow_subscription_drops_past_its_limits() -> ! {
     nc.publish(subject, "{i}")?
   }
   nc.flush()?
-  time.sleep(100)
+  dropped_at_least(sub, 44)
   let p = sub.pending()
   assert_eq(p.msgs <= 5, true)
   assert_eq(p.dropped >= 44, true)
@@ -538,7 +547,7 @@ fn test_a_slow_subscription_drops_past_its_limits() -> ! {
   nc.publish(subject, "0123456789")?
   nc.publish(subject, "more")?
   nc.flush()?
-  time.sleep(100)
+  dropped_at_least(sub, 45)
   assert_eq(sub.pending().dropped >= 45, true)
 
   match sub.set_pending_limits(0, 10) {
