@@ -124,10 +124,14 @@ type Config {
   cert: String
   key: String
   tls_first: Bool
+  // NKey and JWT login: files read at every connect, so rotated keys work.
+  creds: String
+  nkey_seed_file: String
+  user_jwt_file: String
 }
 
 private fn defaults() -> Config {
-  Config([], "", "", "", "", true, false, false, 120_000, 2, 2_000, 10_000, true, 60, 2_000, 100, 1_000, 8_388_608, false, true, true, 30_000, "_INBOX", 524_288, 67_108_864, "", "", "", false)
+  Config([], "", "", "", "", true, false, false, 120_000, 2, 2_000, 10_000, true, 60, 2_000, 100, 1_000, 8_388_608, false, true, true, 30_000, "_INBOX", 524_288, 67_108_864, "", "", "", false, "", "", "")
 }
 
 private fn parse_url(url: String) -> Config! {
@@ -236,12 +240,21 @@ private fn parse_url(url: String) -> Config! {
       "certfile" -> cfg.cert = value
       "keyfile" -> cfg.key = value
       "tls_first" -> cfg.tls_first = flag(name, value)?
+      "creds" -> cfg.creds = value
+      "nkey_seed_file" -> cfg.nkey_seed_file = value
+      "user_jwt_file" -> cfg.user_jwt_file = value
       _ -> return Invalid("nats: no setting named {name} (see the README for the list)")
     }
   }
 
   if (cfg.cert == "") != (cfg.key == "") {
     return Invalid("nats: a client certificate needs both certfile and keyfile")
+  }
+  if cfg.creds != "" and (cfg.nkey_seed_file != "" or cfg.user_jwt_file != "") {
+    return Invalid("nats: creds holds both the JWT and the seed: give it alone, or user_jwt_file with nkey_seed_file")
+  }
+  if cfg.user_jwt_file != "" and cfg.nkey_seed_file == "" {
+    return Invalid("nats: user_jwt_file needs nkey_seed_file, the seed that signs for it")
   }
   if cfg.tls_first {
     for i in 0..cfg.servers.len() {
@@ -2706,7 +2719,7 @@ private fn hello(cfg: Config, first: Link, tcp: net.Conn, s: Server, deadline: I
     return Invalid("nats: a client certificate needs TLS: use tls://")
   }
 
-  let _ = link.send(("CONNECT " + connect_json(cfg, info) + "\r\nPING\r\n").to_bytes())
+  let _ = link.send(("CONNECT " + connect_json(cfg, info)? + "\r\nPING\r\n").to_bytes())
   while true {
     let r = next_item(link, buf, at, deadline)?
     buf = r.buf
@@ -2749,7 +2762,7 @@ private fn next_item(link: Link, start: Bytes, from: Int, deadline: Int) -> Next
 }
 
 // CONNECT's options, as JSON.
-private fn connect_json(cfg: Config, info: Info) -> String {
+private fn connect_json(cfg: Config, info: Info) -> String! {
   var fields = [
     "\"verbose\":{cfg.verbose}",
     "\"pedantic\":{cfg.pedantic}",
@@ -2771,7 +2784,280 @@ private fn connect_json(cfg: Config, info: Info) -> String {
   if cfg.token != "" {
     fields.push("\"auth_token\":{json.encode(cfg.token)}")
   }
+  for field in identity(cfg, info.nonce ?? "")? {
+    fields.push(field)
+  }
   "\{" + fields.join(",") + "}"
+}
+
+
+// ================================================================ NKeys and credentials
+
+/*
+  NATS's own keys: Ed25519 key pairs written as text. A seed (the secret,
+  "SU..." for a user, 58 characters) is base32 of two prefix bytes, the
+  32-byte Ed25519 seed and a CRC-16; a public key ("U...", 56 characters)
+  is base32 of one prefix byte, the 32-byte public key and a CRC-16.
+
+  To log in, the client signs the nonce from the server's INFO with the
+  seed and sends the signature, with either the public key (NKey login)
+  or a user JWT (decentralized login, a .creds file).
+*/
+
+// The CONNECT fields that prove who we are: nkey or jwt, and sig.
+private fn identity(cfg: Config, nonce: String) -> List[String]! {
+  var jwt = ""
+  var seed_text = ""
+  if cfg.creds != "" {
+    let text = read_secret_file("creds", cfg.creds)?
+    jwt = decorated_jwt(text) ?? ""
+    if jwt == "" {
+      return Invalid("nats: no user JWT in the creds file {cfg.creds}")
+    }
+    seed_text = decorated_seed(text) ?? ""
+    if seed_text == "" {
+      return Invalid("nats: no NKey seed in the creds file {cfg.creds}")
+    }
+  } else if cfg.nkey_seed_file != "" {
+    let text = read_secret_file("nkey_seed_file", cfg.nkey_seed_file)?
+    seed_text = decorated_seed(text) ?? ""
+    if seed_text == "" {
+      return Invalid("nats: no NKey seed in {cfg.nkey_seed_file}")
+    }
+    if cfg.user_jwt_file != "" {
+      jwt = decorated_jwt(read_secret_file("user_jwt_file", cfg.user_jwt_file)?) ?? ""
+      if jwt == "" {
+        return Invalid("nats: no user JWT in {cfg.user_jwt_file}")
+      }
+    }
+  } else {
+    return []
+  }
+
+  let key = nkey(seed_text)?
+  var fields: List[String] = []
+  if jwt != "" {
+    fields.push("\"jwt\":{json.encode(jwt)}")
+  } else {
+    fields.push("\"nkey\":{json.encode(key.public_key())}")
+  }
+  if nonce != "" {
+    fields.push("\"sig\":{json.encode(base64_url(key.sign(nonce.to_bytes())))}")
+  }
+  fields
+}
+
+private fn read_secret_file(setting: String, path: String) -> String! {
+  match fs.read(path) {
+    ok(text) -> text
+    err(e) -> NotFound("nats: can't read the {setting} file {path}: {e.message}")
+  }
+}
+
+// The blocks between "-----BEGIN ...-----" and "------END ...------" lines.
+private fn decorated_blocks(text: String) -> List[String] {
+  var blocks: List[String] = []
+  var inside = false
+  for raw in text.split("\n") {
+    let line = raw.trim()
+    if line.starts_with("---") {
+      inside = line.contains("BEGIN")
+      continue
+    }
+    if inside and line != "" {
+      blocks.push(line)
+      inside = false
+    }
+  }
+  blocks
+}
+
+// The JWT of a creds file (its first block), or of a file holding only it.
+private fn decorated_jwt(text: String) -> String? {
+  let blocks = decorated_blocks(text)
+  if blocks.len() > 0 {
+    return blocks[0]
+  }
+  let bare = text.trim()
+  if bare == "" or bare.contains("\n") {
+    return none
+  }
+  bare
+}
+
+// The first seed (a block or a line starting with SU, SA or SO).
+private fn decorated_seed(text: String) -> String? {
+  var candidates = decorated_blocks(text)
+  for raw in text.split("\n") {
+    candidates.push(raw.trim())
+  }
+  for c in candidates {
+    if c.starts_with("SU") or c.starts_with("SA") or c.starts_with("SO") {
+      return c
+    }
+  }
+  none
+}
+
+/*
+  An NKey from its seed, to sign with:
+
+    let key = nats.nkey("SUAM...")?
+    print(key.public_key())     // UD...
+    let signature = key.sign(data)
+*/
+type KeyPair {
+  // The role, as its prefix letter's value: user, account, operator...
+  prefix: Int
+  #[Sensitive]
+  seed: Bytes
+
+  // The public key, as text ("U...", "A...", "O...").
+  fn public_key(self) -> String {
+    nkey_text([self.prefix], crypto.ed25519_public_key(self.seed))
+  }
+
+  // The seed, as text ("SU..."): a secret.
+  fn seed_text(self) -> String {
+    nkey_text([144 | (self.prefix >> 5), (self.prefix & 31) << 3], self.seed)
+  }
+
+  // The 64-byte Ed25519 signature of `data`.
+  fn sign(self, data: Bytes) -> Bytes {
+    crypto.ed25519_sign(self.seed, data)
+  }
+}
+
+let USER = 160
+let ACCOUNT = 0
+let OPERATOR = 112
+let SERVER = 104
+let CLUSTER = 16
+
+// The key pair of a seed's text ("SU...", "SA...", "SO...", "SN...", "SC...").
+fn nkey(seed: String) -> KeyPair! {
+  let raw = base32_decode(seed.trim()) ?? "".to_bytes()
+  if raw.len() != 36 or not crc_matches(raw) or raw.byte(0) & 248 != 144 {
+    return Invalid("nats: that isn't an NKey seed")
+  }
+  let prefix = ((raw.byte(0) & 7) << 5) | ((raw.byte(1) & 248) >> 3)
+  if not known_prefix(prefix) {
+    return Invalid("nats: that isn't an NKey seed")
+  }
+  KeyPair(prefix, raw.slice(2, 34))
+}
+
+// A new random key pair: kind is "user", "account", "operator", "server"
+// or "cluster" (for tests and tools; nsc makes them in production).
+fn new_nkey(kind: String) -> KeyPair! {
+  let prefix = match kind {
+    "user" -> USER
+    "account" -> ACCOUNT
+    "operator" -> OPERATOR
+    "server" -> SERVER
+    "cluster" -> CLUSTER
+    _ -> return Invalid("nats: an NKey is a user, account, operator, server or cluster, got {kind}")
+  }
+  KeyPair(prefix, crypto.random_bytes(32))
+}
+
+// Whether `signature` is `data` signed by the owner of the public key
+// `public_key` ("U...", "A...", "O..."...); false for a key that isn't one.
+fn nkey_verify(public_key: String, data: Bytes, signature: Bytes) -> Bool {
+  let raw = base32_decode(public_key.trim()) ?? "".to_bytes()
+  if raw.len() != 35 or not crc_matches(raw) or not known_prefix(raw.byte(0)) {
+    return false
+  }
+  crypto.ed25519_verify(raw.slice(1, 33), data, signature)
+}
+
+private fn known_prefix(p: Int) -> Bool {
+  p == USER or p == ACCOUNT or p == OPERATOR or p == SERVER or p == CLUSTER
+}
+
+private fn nkey_text(head: List[Int], key: Bytes) -> String {
+  var all = head
+  for i in 0..key.len() {
+    all.push(key.byte(i))
+  }
+  let crc = crc16(all)
+  all.push(crc & 255)
+  all.push(crc >> 8)
+  base32_encode(all)
+}
+
+// Whether the last two bytes are the CRC-16 of the others (little-endian).
+private fn crc_matches(raw: Bytes) -> Bool {
+  var body: List[Int] = []
+  for i in 0..raw.len() - 2 {
+    body.push(raw.byte(i))
+  }
+  crc16(body) == raw.uint16_le(raw.len() - 2)
+}
+
+// CRC-16/XMODEM (polynomial 0x1021, starting at 0), as NKeys use.
+private fn crc16(data: List[Int]) -> Int {
+  var crc = 0
+  for b in data {
+    crc = crc ^ (b << 8)
+    for _ in 0..8 {
+      if crc & 0x8000 != 0 {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff
+      } else {
+        crc = (crc << 1) & 0xffff
+      }
+    }
+  }
+  crc
+}
+
+let BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+// Base32 (RFC 4648) without padding.
+private fn base32_encode(data: List[Int]) -> String {
+  var out: List[String] = []
+  var bits = 0
+  var count = 0
+  for b in data {
+    bits = (bits << 8) | b
+    count += 8
+    while count >= 5 {
+      count -= 5
+      let at = (bits >> count) & 31
+      out.push(BASE32.slice(at, at + 1))
+    }
+    bits = bits & ((1 << count) - 1)
+  }
+  if count > 0 {
+    let at = (bits << (5 - count)) & 31
+    out.push(BASE32.slice(at, at + 1))
+  }
+  out.join("")
+}
+
+private fn base32_decode(text: String) -> Bytes? {
+  var out: List[Int] = []
+  var bits = 0
+  var count = 0
+  for i in 0..text.len() {
+    let v = BASE32.find(text.slice(i, i + 1)) ?? -1
+    if v < 0 {
+      return none
+    }
+    bits = (bits << 5) | v
+    count += 5
+    if count >= 8 {
+      count -= 8
+      out.push((bits >> count) & 255)
+      bits = bits & ((1 << count) - 1)
+    }
+  }
+  Bytes.from_list(out)
+}
+
+// Base64 for URLs, without padding (what the server expects for sig).
+private fn base64_url(data: Bytes) -> String {
+  base64.encode(data).replace("+", "-").replace("/", "_").replace("=", "")
 }
 
 // ================================================================ tracing

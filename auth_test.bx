@@ -1,0 +1,179 @@
+/*
+  NKeys and JWT login (creds files). Run with ./test.sh: real servers in
+  Docker, one where a user logs in by NKey (54228) and one in operator
+  mode (54229), made by testdata/keys/main.bx.
+*/
+
+import crypto
+import fs
+import nats
+
+let NKEY = "nats://127.0.0.1:54228"
+let JWT = "nats://127.0.0.1:54229"
+let ONCE = "max_reconnects=0&retry_on_failed_connect=false"
+
+// Logs in with `settings`, sends a message to itself, and gives it back.
+fn round_trip(url: String, settings: String) -> String! {
+  let c = nats.connect("{url}?{settings}&{ONCE}")?
+  let sub = c.subscribe("montreal.>")?
+  c.publish("montreal.orders", "order 42")?
+  let got = sub.next_within(5_000)? ?? nats.msg("none", "nothing came")
+  c.close()
+  got.text()
+}
+
+fn refusal(url: String, settings: String) -> String {
+  match nats.connect("{url}?{settings}&{ONCE}") {
+    ok(c) -> {
+      c.close()
+      "connected"
+    }
+    err(e) -> "{kind_of(e)}: {e.message}"
+  }
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    _ -> "other"
+  }
+}
+
+fn scratch(name: String, text: String) -> String {
+  let path = "/tmp/binx-nats-auth-{name}"
+  match fs.write(path, text) {
+    ok -> {}
+    err(e) -> panic("can't write {path}: {e.message}")
+  }
+  path
+}
+
+
+// ================================================================ logging in
+
+fn test_an_nkey_seed_file() {
+  assert_eq(round_trip(NKEY, "nkey_seed_file=testdata/user.nk") ?? "failed", "order 42")
+}
+
+fn test_a_creds_file() {
+  assert_eq(round_trip(JWT, "creds=testdata/user.creds") ?? "failed", "order 42")
+}
+
+fn test_a_jwt_file_and_its_seed() {
+  assert_eq(round_trip(JWT, "user_jwt_file=testdata/user.jwt&nkey_seed_file=testdata/jwt_user.nk") ?? "failed", "order 42")
+}
+
+fn test_the_wrong_seed_is_refused() {
+  // The JWT names another user's key: the signature can't match it.
+  let r = refusal(JWT, "user_jwt_file=testdata/user.jwt&nkey_seed_file=testdata/user.nk")
+  assert_eq(r, "Unauthorized: nats: Authorization Violation")
+  // A key the NKey server doesn't know.
+  let stranger = scratch("stranger.nk", (nats.new_nkey("user") ?? panic("no key")).seed_text())
+  assert_eq(refusal(NKEY, "nkey_seed_file={stranger}"), "Unauthorized: nats: Authorization Violation")
+  // No key at all.
+  assert_eq(refusal(NKEY, "name=nobody"), "Unauthorized: nats: Authorization Violation")
+}
+
+fn test_a_server_without_a_nonce() {
+  // The token server asks for no signature: the key goes without one.
+  assert_eq(round_trip("nats://montreal-token@127.0.0.1:54225", "nkey_seed_file=testdata/user.nk") ?? "failed", "order 42")
+}
+
+
+// ================================================================ wrong files and settings
+
+fn test_missing_and_empty_files() {
+  let missing = refusal(NKEY, "creds=/tmp/binx-nats-no-such.creds")
+  assert(missing.starts_with("NotFound: nats: can't read the creds file /tmp/binx-nats-no-such.creds: "), missing)
+  assert(refusal(NKEY, "nkey_seed_file=/tmp/binx-nats-no-such.nk").starts_with("NotFound: nats: can't read the nkey_seed_file file "))
+  assert(refusal(JWT, "user_jwt_file=/tmp/binx-nats-no-such.jwt&nkey_seed_file=testdata/user.nk").starts_with("NotFound: nats: can't read the user_jwt_file file "))
+
+  let seed_only = scratch("seed-only.creds", "-----BEGIN USER NKEY SEED-----\n" + (fs.read("testdata/user.nk") ?? "") + "------END USER NKEY SEED------\n")
+  // Its one block is taken as the JWT, as nats.go does: the server refuses it.
+  assert_eq(refusal(JWT, "creds={seed_only}"), "Unauthorized: nats: Authorization Violation")
+
+  let jwt_only = scratch("jwt-only.creds", "-----BEGIN NATS USER JWT-----\n" + (fs.read("testdata/user.jwt") ?? "") + "------END NATS USER JWT------\n")
+  assert_eq(refusal(JWT, "creds={jwt_only}"), "Invalid: nats: no NKey seed in the creds file {jwt_only}")
+
+  let empty = scratch("empty", "")
+  assert_eq(refusal(JWT, "creds={empty}"), "Invalid: nats: no user JWT in the creds file {empty}")
+  assert_eq(refusal(NKEY, "nkey_seed_file={empty}"), "Invalid: nats: no NKey seed in {empty}")
+  let two_lines = scratch("two-lines.jwt", "eyJ0eXAi\neyJqdGki\n")
+  assert_eq(refusal(JWT, "user_jwt_file={two_lines}&nkey_seed_file=testdata/jwt_user.nk"), "Invalid: nats: no user JWT in {two_lines}")
+  let not_a_seed = scratch("not-a-seed.nk", "SUNOTASEED\n")
+  assert_eq(refusal(NKEY, "nkey_seed_file={not_a_seed}"), "Invalid: nats: that isn't an NKey seed")
+}
+
+fn test_settings_that_dont_go_together() {
+  match nats.parse_url("nats://h?creds=a&nkey_seed_file=b") {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert_eq(e.message, "nats: creds holds both the JWT and the seed: give it alone, or user_jwt_file with nkey_seed_file")
+  }
+  match nats.parse_url("nats://h?creds=a&user_jwt_file=b") {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert_eq(e.message, "nats: creds holds both the JWT and the seed: give it alone, or user_jwt_file with nkey_seed_file")
+  }
+  match nats.parse_url("nats://h?user_jwt_file=b") {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert_eq(e.message, "nats: user_jwt_file needs nkey_seed_file, the seed that signs for it")
+  }
+}
+
+
+// ================================================================ keys
+
+// Checked against an independent encoder (Python's base32 and CRC-16) and
+// OpenSSL's Ed25519 public key for the RFC 8032 test seed.
+fn test_known_keys() {
+  let k = nats.nkey("SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA") ?? panic("refused")
+  assert_eq(k.public_key(), "UDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRUVAL")
+  let a = nats.nkey("  SAAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YHY3Q\n") ?? panic("refused")
+  assert_eq(a.public_key(), "ADLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRVRTU")
+  let o = nats.nkey("SOAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YFUVY") ?? panic("refused")
+  assert_eq(o.public_key(), "ODLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRVH7S")
+  assert_eq(o.seed_text(), "SOAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YFUVY")
+}
+
+fn test_new_keys_sign_and_verify() {
+  for kind in ["user", "account", "operator", "server", "cluster"] {
+    let k = nats.new_nkey(kind) ?? panic("refused {kind}")
+    let again = nats.nkey(k.seed_text()) ?? panic("can't read back {kind}")
+    assert_eq(again.public_key(), k.public_key())
+    let sig = k.sign("nonce".to_bytes())
+    assert(nats.nkey_verify(k.public_key(), "nonce".to_bytes(), sig))
+    assert(not nats.nkey_verify(k.public_key(), "other".to_bytes(), sig))
+  }
+  assert((nats.new_nkey("user") ?? panic("refused")).public_key().starts_with("U"))
+  match nats.new_nkey("admin") {
+    ok(_) -> assert(false, "accepted")
+    err(e) -> assert_eq(e.message, "nats: an NKey is a user, account, operator, server or cluster, got admin")
+  }
+}
+
+fn test_text_that_isnt_a_key() {
+  let user = "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA"
+  for bad in [
+    "",
+    "SUAJ2YNRTX",                                                     // too short
+    user.slice(0, 10) + "Z" + user.slice(11, user.len()),              // CRC doesn't match
+    "su" + user.slice(2, user.len()),                                  // not base32
+    "UDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRUVAL",        // a public key
+    nats.KeyPair(8, crypto.random_bytes(32)).seed_text(),              // a seed of an unknown role
+  ] {
+    match nats.nkey(bad) {
+      ok(_) -> assert(false, "accepted {bad}")
+      err(e) -> assert_eq(e.message, "nats: that isn't an NKey seed")
+    }
+  }
+  let k = nats.nkey(user) ?? panic("refused")
+  let sig = k.sign("x".to_bytes())
+  assert(not nats.nkey_verify("UDLVV", "x".to_bytes(), sig))
+  assert(not nats.nkey_verify("UDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRUVAB", "x".to_bytes(), sig))
+  assert(not nats.nkey_verify(crafted_public(8), "x".to_bytes(), sig))
+}
+
+fn crafted_public(prefix: Int) -> String {
+  nats.KeyPair(prefix, crypto.random_bytes(32)).public_key()
+}

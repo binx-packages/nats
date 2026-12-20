@@ -930,14 +930,42 @@ fn drain_sub(sub: nats.Sub, out: Channel[String]) {
   }
 }
 
+// As pongs_in_pairs, and tells `seen` when the subscription's drain is
+// waiting (its UNSUB, then its PING, came).
+fn pongs_in_pairs_told(l: net.Listener, seen: Channel[String]) {
+  let w = greet(l, "")
+  var pings = 0
+  var unsubbed = false
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    if line.starts_with("UNSUB") {
+      unsubbed = true
+    }
+    if line == "PING" {
+      pings += 1
+      if unsubbed {
+        seen.send("waiting")
+        unsubbed = false
+      }
+      if pings % 2 == 0 {
+        w.send("PONG\r\nPONG\r\n")
+      }
+    }
+  }
+}
+
 fn test_a_subscription_drained_while_the_connection_drains() -> ! {
   let l = listen(25842)
-  spawn pongs_in_pairs(l)
+  let seen: Channel[String] = channel()
+  spawn pongs_in_pairs_told(l, seen)
   let nc = client(25842, "")
   let sub = nc.subscribe("a")?
   let done: Channel[String] = channel()
   spawn drain_sub(sub, done)
-  time.sleep(100)
+  assert_eq(seen.receive_within(5_000) ?? "", "waiting")
   // Its PING waits for a partner: the connection's drain sends it.
   nc.drain()?
   assert_eq(done.receive_within(5_000) ?? "", "drained")
@@ -1050,4 +1078,68 @@ fn test_a_server_that_keeps_talking_cant_hold_connect() -> ! {
   let started = time.now_ms()
   assert_eq(refusal("nats://127.0.0.1:25846?connect_timeout=300"), "nats: the server didn't answer in time while connecting")
   assert_eq(time.now_ms() - started < 3_000, true)
+}
+
+
+// ================================================================ pongs
+
+// Greets, then sends a PONG nobody asked for, and a PING after it: the
+// client's PONG says it has read both, in order.
+fn unasked_pong(l: net.Listener, ready: Channel[String]) {
+  let w = greet(l, "")
+  w.send("PONG\r\nPING\r\n")
+  let _ = w.until("PONG")
+  ready.send("read")
+  idle(w)
+}
+
+fn test_a_pong_nobody_asked_for() -> ! {
+  let l = listen(25848)
+  let ready: Channel[String] = channel()
+  spawn unasked_pong(l, ready)
+  let nc = client(25848, "")
+  assert_eq(ready.receive_within(5_000) ?? "", "read")
+  // Ignored: the next flush still waits for its own PONG.
+  nc.flush()?
+  assert_eq(nc.status(), "connected")
+  nc.close()
+}
+
+// Answers PINGs only two at a time, after the second arrives.
+fn pongs_two_at_a_time(l: net.Listener) {
+  let w = greet(l, "")
+  var pings = 0
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    if line == "PING" {
+      pings += 1
+      if pings % 2 == 0 {
+        w.send("PONG\r\nPONG\r\n")
+      }
+    }
+  }
+}
+
+fn flush_and_say(nc: nats.Conn, out: Channel[String]) {
+  match nc.flush() {
+    ok -> out.send("flushed")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_two_flushes_waiting_at_once() -> ! {
+  let l = listen(25849)
+  spawn pongs_two_at_a_time(l)
+  let nc = client(25849, "")
+  let done: Channel[String] = channel()
+  // Neither is answered until both PINGs are out: the first PONG goes to
+  // the first, the second to the other.
+  spawn flush_and_say(nc, done)
+  spawn flush_and_say(nc, done)
+  assert_eq(done.receive_within(5_000) ?? "", "flushed")
+  assert_eq(done.receive_within(5_000) ?? "", "flushed")
+  nc.close()
 }

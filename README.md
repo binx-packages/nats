@@ -98,6 +98,34 @@ An address is one server or several, separated by commas, then settings after `?
 | `cacertfile` | The certificate authorities to trust | the system's |
 | `certfile`, `keyfile` | A client certificate and its key | |
 | `tls_first` | `true`: TLS before anything else (servers with `handshake_first`) | `false` |
+| `creds` | A credentials file (`.creds`, from `nsc`): a user JWT and its NKey seed | |
+| `nkey_seed_file` | A file with an NKey seed (`SU...`), to log in by NKey | |
+| `user_jwt_file` | A file with a user JWT, signed for with `nkey_seed_file`'s seed | |
+
+### NKeys and credentials files
+
+Servers in operator mode (Synadia Cloud, or your own with `nsc`) log users in with a **credentials file**: a user JWT and the NKey seed that proves it's yours. Servers with `nkey` users take the seed alone. The seed never leaves your program: the server sends a random nonce, the package signs it with Ed25519, and only the signature goes back.
+
+```
+let nc = nats.connect("tls://connect.ngs.global?creds=/etc/montreal/orders.creds")?
+let nc = nats.connect("nats://nats1.montreal.example?nkey_seed_file=/etc/montreal/user.nk")?
+let nc = nats.connect("nats://nats1.montreal.example?user_jwt_file=/etc/montreal/user.jwt&nkey_seed_file=/etc/montreal/user.nk")?
+```
+
+The files are read at every connection, so keys rotated on disk are used at the next reconnect. A missing file is `NotFound`, a file without a JWT or seed `Invalid`, and a key the server doesn't accept `Unauthorized`; seeds never appear in a message.
+
+For tools and tests, the keys themselves:
+
+```
+let key = nats.nkey("SUAM...")?              // from a seed's text
+print(key.public_key())                       // UDXU...
+let sig = key.sign(nonce)                     // 64 bytes, Ed25519
+nats.nkey_verify(key.public_key(), nonce, sig)  // true
+let fresh = nats.new_nkey("account")?         // user, account, operator, server or cluster
+print(fresh.seed_text())                      // SA...
+```
+
+`testdata/keys/main.bx` shows how to make operator, account and user JWTs with them.
 
 `nc.status()` says `connected`, `reconnecting`, `draining` or `closed`; `nc.connected_url()`, `nc.servers()`, `nc.info()`, `nc.stats()`, `nc.rtt()` and `nc.max_payload()` tell the rest. `nc.drain()` lets every subscription finish what it received, then closes; `nc.close()` closes at once. Passwords and tokens never appear in a failure's message.
 
@@ -272,7 +300,7 @@ JetStream's failures carry the fields `code` and `err_code`, as the server sent 
 | Reconnecting with a buffer, cluster discovery, lame duck | ✅ | ✅ | ✅ |
 | TLS, TLS first, client certificates | ✅ | ✅ | ✅ |
 | User and password, token | ✅ | ✅ | ✅ |
-| NKeys and credentials files (`.creds`, JWT) | ❌ not yet | ✅ | ✅ |
+| NKeys and credentials files (`.creds`, JWT) | ✅ | ✅ | ✅ |
 | WebSocket | ✅ | ✅ | ✅ |
 | Streams: every setting, mirrors, sources, transforms, per-message TTL | ✅ | ✅ | ✅ |
 | Publishing with acknowledgements, expectations, async | ✅ | ✅ | ✅ |

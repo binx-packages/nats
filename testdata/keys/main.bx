@@ -1,0 +1,97 @@
+/*
+  Makes the test keys and JWTs in testdata (test keys only, never used
+  anywhere else): run `binx run main.bx` here after changing it. The seeds
+  come from fixed labels, and Ed25519 signatures are deterministic, so the
+  same files come out every time.
+
+    nkey.conf     a server where the user UNKEY... logs in by NKey
+    user.nk       that user's seed
+    jwt.conf      a server in operator mode, with one account
+    user.creds    a user of that account: JWT and seed
+    user.jwt      the same JWT alone, with user.nk's sibling seed in jwt_user.nk
+*/
+
+import base64
+import crypto
+import fs
+import nats
+
+fn key(prefix: Int, label: String) -> nats.KeyPair {
+  nats.KeyPair(prefix, crypto.sha256("binx nats test {label}".to_bytes()))
+}
+
+fn b64(text: String) -> String {
+  url(base64.encode(text.to_bytes()))
+}
+
+fn url(b64: String) -> String {
+  b64.replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+// A JWT signed by `issuer`, with the claims `body` (JSON without its braces).
+fn jwt(issuer: nats.KeyPair, subject: String, name: String, body: String) -> String {
+  let claims = "\"iat\":1767225600,\"iss\":\"{issuer.public_key()}\",\"name\":\"{name}\",\"sub\":\"{subject}\",{body}"
+  let jti = crypto.sha256(claims.to_bytes()).hex().upper().slice(0, 52)
+  let head = b64("\{\"typ\":\"JWT\",\"alg\":\"ed25519-nkey\"}")
+  let payload = b64("\{\"jti\":\"{jti}\",{claims}}")
+  let signed = head + "." + payload
+  signed + "." + url(base64.encode(issuer.sign(signed.to_bytes())))
+}
+
+fn write(path: String, text: String) -> ! {
+  fs.write(path, text)?
+  print("wrote {path}")
+}
+
+fn main() -> ! {
+  // NKey login.
+  let nkey_user = key(nats.USER, "nkey user")
+  write("../user.nk", nkey_user.seed_text() + "\n")?
+  write("../nkey.conf", """
+    # A server where one user logs in by NKey (see keys/main.bx).
+    port: 4222
+    authorization \{
+      users = [
+        \{ nkey: "{nkey_user.public_key()}" }
+      ]
+    }
+
+    """)?
+
+  // Operator mode: operator, account, user.
+  let operator = key(nats.OPERATOR, "operator")
+  let account = key(nats.ACCOUNT, "account")
+  let user = key(nats.USER, "jwt user")
+  let operator_jwt = jwt(operator, operator.public_key(), "binx-test", "\"nats\":\{\"type\":\"operator\",\"version\":2}")
+  let account_jwt = jwt(operator, account.public_key(), "montreal", "\"nats\":\{\"limits\":\{\"subs\":-1,\"data\":-1,\"payload\":-1,\"imports\":-1,\"exports\":-1,\"wildcards\":true,\"conn\":-1,\"leaf\":-1},\"default_permissions\":\{\"pub\":\{},\"sub\":\{}},\"type\":\"account\",\"version\":2}")
+  let user_jwt = jwt(account, user.public_key(), "ana", "\"nats\":\{\"pub\":\{},\"sub\":\{},\"subs\":-1,\"data\":-1,\"payload\":-1,\"type\":\"user\",\"version\":2}")
+
+  write("../jwt.conf", """
+    # A server in operator mode, with one account (see keys/main.bx).
+    port: 4222
+    operator: {operator_jwt}
+    resolver: MEMORY
+    resolver_preload: \{
+      {account.public_key()}: {account_jwt}
+    }
+
+    """)?
+  write("../user.creds", """
+    -----BEGIN NATS USER JWT-----
+    {user_jwt}
+    ------END NATS USER JWT------
+
+    ************************* IMPORTANT *************************
+    NKEY Seed printed below can be used to sign and prove identity.
+    NKEYs are sensitive and should be treated as secrets.
+
+    -----BEGIN USER NKEY SEED-----
+    {user.seed_text()}
+    ------END USER NKEY SEED------
+
+    *************************************************************
+
+    """)?
+  write("../user.jwt", user_jwt + "\n")?
+  write("../jwt_user.nk", user.seed_text() + "\n")?
+}

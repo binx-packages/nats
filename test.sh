@@ -13,6 +13,8 @@
 #   54226  TLS, either first or after INFO (testdata's certificates);
 #          WebSocket over TLS (wss://) on 54243
 #   54227  TLS with client certificates (testdata/client.pem)
+#   54228  the user of testdata/user.nk logs in by NKey
+#   54229  operator mode (JWT): testdata/user.creds logs in
 #   54231, 54232  a two-server cluster
 set -eu
 cd "$(dirname "$0")"
@@ -32,7 +34,7 @@ case "${NATS_VERSION:-2.12}" in
 esac
 
 net=binx-nats-test
-servers="binx-nats-main binx-nats-token binx-nats-tls binx-nats-mtls binx-nats-c1 binx-nats-c2"
+servers="binx-nats-main binx-nats-token binx-nats-tls binx-nats-mtls binx-nats-nkey binx-nats-jwt binx-nats-c1 binx-nats-c2"
 stop() {
   for s in $servers; do docker rm -fv "$s" >/dev/null 2>&1 || true; done
   docker network rm "$net" >/dev/null 2>&1 || true
@@ -50,6 +52,8 @@ start binx-nats-main main.conf -p 127.0.0.1:54222:4222 -p 127.0.0.1:58222:8222 -
 start binx-nats-token token.conf -p 127.0.0.1:54225:4222
 start binx-nats-tls tls.conf -p 127.0.0.1:54226:4222 -p 127.0.0.1:54243:8443
 start binx-nats-mtls mtls.conf -p 127.0.0.1:54227:4222
+start binx-nats-nkey nkey.conf -p 127.0.0.1:54228:4222
+start binx-nats-jwt jwt.conf -p 127.0.0.1:54229:4222
 start binx-nats-c1 cluster1.conf -p 127.0.0.1:54231:4222
 start binx-nats-c2 cluster2.conf -p 127.0.0.1:54232:4222
 
@@ -61,7 +65,7 @@ fi
 # Ready when every server answers, and the cluster's two servers see each other.
 tries=0
 until curl -fs http://127.0.0.1:58222/healthz >/dev/null 2>&1 &&
-  for p in 54225 54226 54227 54231 54232 54280 54243; do nc -z 127.0.0.1 $p 2>/dev/null || exit 1; done &&
+  for p in 54225 54226 54227 54228 54229 54231 54232 54280 54243; do nc -z 127.0.0.1 $p 2>/dev/null || exit 1; done &&
   docker logs binx-nats-c1 2>&1 | grep -q "Route connection created"; do
   tries=$((tries + 1))
   if [ "$tries" -gt 60 ]; then
