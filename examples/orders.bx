@@ -1,0 +1,79 @@
+/*
+  A shop in Montreal, on NATS: orders are kept in a JetStream stream,
+  workers handle them and acknowledge each one, prices come from a key-value
+  bucket, and a tax service answers requests. Run it with the tests' server
+  (../test.sh starts one, on 54222).
+*/
+
+import json
+import nats
+
+type Order {
+  id: Int
+  city: String
+  cents: Int
+}
+
+// ---------------------------------------------------------------- the tax service
+
+// Quebec's sales taxes (GST 5% and QST 9.975%), in cents.
+fn tax(r: nats.Request) {
+  match r.text().to_int() {
+    some(cents) -> r.respond("{cents * 114975 / 100000}") catch e {}
+    none -> r.error("400", "send an amount in cents") catch e {}
+  }
+}
+
+// ---------------------------------------------------------------- the shop
+
+fn main() -> ! {
+  let nc = nats.connect("nats://binx:binx-secret@localhost:54222")?
+  let js = nats.jetstream(nc)
+
+  // Orders are kept for a day; each is handled once by a worker.
+  var orders = nats.stream("EXAMPLE_ORDERS", ["example.orders.>"])
+  orders.max_age_ms = 24 * 3_600_000
+  orders.duplicate_window_ms = 60_000
+  let _s = js.create_or_update_stream(orders)?
+  let _purged = js.purge_stream("EXAMPLE_ORDERS")?
+
+  var workers = nats.consumer("example-workers")
+  workers.ack_wait_ms = 30_000
+  workers.max_deliver = 5
+  let _c = js.create_or_update_consumer("EXAMPLE_ORDERS", workers)?
+
+  // Prices live in a bucket.
+  let prices = js.create_or_update_key_value(nats.key_value_config("example_prices"))?
+  let _p1 = prices.put("poutine", "1295")?
+  let _p2 = prices.put("bagel", "350")?
+
+  let svc = nats.add_service(nc, nats.service("example-tax", "1.0.0"))?
+  var endpoint = nats.endpoint("tax")
+  endpoint.subject = "example.tax"
+  svc.add_endpoint_with(endpoint, tax)?
+
+  // Publish three orders. The id makes a retried publish harmless.
+  for o in [Order(1, "Montreal", 1295), Order(2, "Quebec City", 350), Order(3, "Laval", 2590)] {
+    let m = nats.msg("example.orders.new", json.encode(o)).with_msg_id("order-{o.id}")
+    let ack = js.publish_msg(m)?
+    print("stored order {o.id} as #{ack.seq}")
+  }
+
+  // A worker: fetch, ask the tax service, acknowledge.
+  for m in js.fetch("EXAMPLE_ORDERS", "example-workers", 10, 2_000)? {
+    let order: Order? = json.decode(m.text())
+    match order {
+      some(o) -> {
+        let taxed = nc.request("example.tax", "{o.cents}", 2_000)?.text()
+        print("order {o.id} from {o.city}: {o.cents} cents, {taxed} with taxes")
+        m.ack()?
+      }
+      none -> m.term()?
+    }
+  }
+
+  let price = prices.get("poutine")?
+  print("a poutine costs {price.text()} cents (revision {price.revision})")
+  svc.stop()
+  nc.close()
+}

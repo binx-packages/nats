@@ -1,0 +1,266 @@
+// The object store against a real NATS server. Run with ./test.sh.
+
+import crypto
+import fs
+import nats
+
+// ---------------------------------------------------------------- helpers
+
+fn js() -> nats.JetStream {
+  let nc = nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+  nats.jetstream(nc)
+}
+
+fn store(j: nats.JetStream, name: String) -> nats.ObjectStore {
+  j.delete_object_store(name) catch e {}
+  j.create_object_store(nats.object_store_config(name)) ?? panic("no store {name}")
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    _ -> "other"
+  }
+}
+
+fn must(i: nats.ObjectInfo?, what: String) -> nats.ObjectInfo! {
+  match i {
+    some(v) -> v
+    none -> return Failed(what)
+  }
+}
+
+// ---------------------------------------------------------------- objects
+
+fn test_objects_are_stored_read_and_replaced() -> ! {
+  let j = js()
+  let s = store(j, "obj_files")
+  // Several chunks: 300 KB at 128 KB each.
+  let big = crypto.random_bytes(300 * 1024)
+  let info = s.put_bytes("photos/montreal.jpg", big)?
+  assert_eq(info.size, 300 * 1024)
+  assert_eq(info.chunks, 3)
+  assert_eq(info.digest.starts_with("SHA-256="), true)
+  assert_eq(info.bucket, "obj_files")
+  let back = s.get("photos/montreal.jpg")?
+  assert_eq(crypto.equal(back, big), true)
+  let read = s.get_info("photos/montreal.jpg")?
+  assert_eq(read.nuid, info.nuid)
+  assert_eq(read.modified != "", true)
+  // A new version: the old chunks go.
+  let small = s.put_string("photos/montreal.jpg", "smaller")?
+  assert_eq(small.chunks, 1)
+  assert_eq(s.get_string("photos/montreal.jpg")?, "smaller")
+  assert_eq(s.status()?.size < 300 * 1024, true)
+  // An empty object.
+  let _e = s.put_bytes("empty", "".to_bytes())?
+  assert_eq(s.get("empty")?.len(), 0)
+  // Small chunks of its own size.
+  var meta = nats.object("notes.txt")
+  meta.chunk_size = 4
+  meta.description = "Notes from Quebec City"
+  meta.metadata = {"city": "quebec"}
+  meta.headers = {"Content-Type": ["text/plain"]}
+  let notes = s.put(meta, "one two three".to_bytes())?
+  assert_eq(notes.chunks, 4)
+  assert_eq(s.get_string("notes.txt")?, "one two three")
+  let ni = s.get_info("notes.txt")?
+  assert_eq(ni.description, "Notes from Quebec City")
+  assert_eq(ni.metadata["city"] ?? "", "quebec")
+  assert_eq((ni.headers["Content-Type"] ?? [""])[0], "text/plain")
+  assert_eq(ni.chunk_size, 4)
+  j.delete_object_store("obj_files")?
+}
+
+fn test_deleting_and_listing() -> ! {
+  let j = js()
+  let s = store(j, "obj_list")
+  let _a = s.put_string("a", "1")?
+  let _b = s.put_string("b", "2")?
+  let _c = s.put_string("c", "3")?
+  s.delete("b")?
+  match s.get("b") {
+    ok(_) -> return Failed("read a deleted object")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  match s.delete("b") {
+    ok -> return Failed("deleted twice")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  var names: List[String] = []
+  for i in s.list()? {
+    names.push(i.name)
+  }
+  assert_eq(names.join(","), "a,c")
+  assert_eq(s.list_all(true)?.len(), 3)
+  // Deleted, then stored again.
+  let _b2 = s.put_string("b", "back")?
+  assert_eq(s.get_string("b")?, "back")
+  assert_eq(j.object_store_names()?.join(",").contains("obj_list"), true)
+  var found = false
+  for st in j.object_store_statuses()? {
+    if st.bucket == "obj_list" {
+      found = true
+    }
+  }
+  assert_eq(found, true)
+  let empty = store(j, "obj_empty")
+  assert_eq(empty.list()?.len(), 0)
+  j.delete_object_store("obj_list")?
+  j.delete_object_store("obj_empty")?
+}
+
+fn test_renaming_and_metadata() -> ! {
+  let j = js()
+  let s = store(j, "obj_meta")
+  let _a = s.put_string("draft.txt", "text")?
+  let _b = s.put_string("taken.txt", "other")?
+  var m = nats.object("final.txt")
+  m.description = "Final"
+  s.update_meta("draft.txt", m)?
+  assert_eq(s.get_string("final.txt")?, "text")
+  assert_eq(s.get_info("final.txt")?.description, "Final")
+  match s.get_info("draft.txt") {
+    ok(_) -> return Failed("the old name is still there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  match s.update_meta("final.txt", nats.object("taken.txt")) {
+    ok -> return Failed("renamed over another object")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  // Same name, other description.
+  var same = nats.object("final.txt")
+  same.description = "Final, again"
+  s.update_meta("final.txt", same)?
+  assert_eq(s.get_info("final.txt")?.description, "Final, again")
+  j.delete_object_store("obj_meta")?
+}
+
+fn test_links() -> ! {
+  let j = js()
+  let s = store(j, "obj_links")
+  let other = store(j, "obj_other")
+  let target = other.put_string("logo.png", "png bytes")?
+  let link = s.add_link("logo", target)?
+  assert_eq((link.link ?? nats.ObjectLink("", "")).name, "logo.png")
+  assert_eq(s.get_string("logo")?, "png bytes")
+  let to_bucket = s.add_bucket_link("everything", other)?
+  assert_eq((to_bucket.link ?? nats.ObjectLink("", "x")).name, "")
+  match s.get("everything") {
+    ok(_) -> return Failed("read a bucket link as data")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  match s.add_link("again", link) {
+    ok(_) -> return Failed("a link to a link")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  let _plain = s.put_string("plain", "x")?
+  match s.add_link("plain", target) {
+    ok(_) -> return Failed("a link over an object")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  other.delete("logo.png")?
+  let gone = nats.ObjectInfo("logo.png", "", {}, {}, "obj_other", "", 0, "", 0, "", true, none, 0)
+  match s.add_link("dead", gone) {
+    ok(_) -> return Failed("a link to a deleted object")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  j.delete_object_store("obj_links")?
+  j.delete_object_store("obj_other")?
+}
+
+fn test_files() -> ! {
+  let j = js()
+  let s = store(j, "obj_disk")
+  let dir = "/tmp/binx-nats-obj-test"
+  fs.make_dir(dir) catch e {}
+  fs.write("{dir}/in.txt", "from a file in Gatineau")?
+  let _i = s.put_file("doc", "{dir}/in.txt")?
+  s.get_file("doc", "{dir}/out.txt")?
+  assert_eq(fs.read("{dir}/out.txt")?, "from a file in Gatineau")
+  fs.remove_all(dir)?
+  match s.put_file("x", "/nowhere/at/all") {
+    ok(_) -> return Failed("stored a file that isn't there")
+    err(e) -> assert_eq(e.message != "", true)
+  }
+  j.delete_object_store("obj_disk")?
+}
+
+fn test_refusals_and_sealing() -> ! {
+  let j = js()
+  let s = store(j, "obj_seal")
+  match s.put_string("", "x") {
+    ok(_) -> return Failed("an object without a name")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  var neg = nats.object("n")
+  neg.chunk_size = -1
+  match s.put(neg, "x".to_bytes()) {
+    ok(_) -> return Failed("a negative chunk size")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  match s.get_string("missing") {
+    ok(_) -> return Failed("read a missing object")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  let _s = s.put_string("before", "sealed after")?
+  s.seal()?
+  assert_eq(s.status()?.sealed, true)
+  match s.put_string("after", "x") {
+    ok(_) -> return Failed("stored in a sealed store")
+    err(e) -> assert_eq(e.message != "", true)
+  }
+  match j.object_store("obj_never") {
+    ok(_) -> return Failed("bound a store that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  j.delete_object_store("obj_seal")?
+  match j.delete_object_store("obj_seal") {
+    ok -> return Failed("deleted twice")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+}
+
+fn test_store_settings() -> ! {
+  let j = js()
+  j.delete_object_store("obj_settings") catch e {}
+  var c = nats.object_store_config("obj_settings")
+  c.description = "Backups"
+  c.ttl_ms = 3_600_000
+  c.storage = "memory"
+  c.compression = true
+  c.metadata = {"owner": "sherbrooke"}
+  let s = j.create_object_store(c)?
+  let st = s.status()?
+  assert_eq(st.description, "Backups")
+  assert_eq(st.ttl_ms, 3_600_000)
+  assert_eq(st.storage, "memory")
+  assert_eq(st.compressed, true)
+  assert_eq(st.metadata["owner"] ?? "", "sherbrooke")
+  c.description = "Backups, kept"
+  let _u = j.update_object_store(c)?
+  assert_eq(s.status()?.description, "Backups, kept")
+  let _again = j.create_or_update_object_store(c)?
+  assert_eq(j.object_store("obj_settings")?.bucket, "obj_settings")
+  j.delete_object_store("obj_settings")?
+}
+
+fn test_watching_objects() -> ! {
+  let j = js()
+  let s = store(j, "obj_watch")
+  let _a = s.put_string("first", "1")?
+  let w = s.watch()?
+  let first = w.next_within(5_000)?
+  assert_eq(must(first, "nothing")?.name, "first")
+  assert_eq(w.ready_within(5_000), true)
+  let _b = s.put_string("second", "2")?
+  s.delete("first")?
+  let second = w.next_within(5_000)?
+  assert_eq(must(second, "no change")?.name, "second")
+  let gone = w.next_within(5_000)?
+  assert_eq(must(gone, "no delete")?.deleted, true)
+  w.stop()
+  j.delete_object_store("obj_watch")?
+}

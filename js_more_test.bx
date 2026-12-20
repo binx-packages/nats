@@ -1,0 +1,354 @@
+// More JetStream against a real NATS server: copies between streams,
+// retries, time to live, damaged objects, and what only newer servers do.
+// Run with ./test.sh.
+
+import base64
+import crypto
+import nats
+import time
+
+// ---------------------------------------------------------------- helpers
+
+fn conn() -> nats.Conn {
+  nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+}
+
+fn js() -> nats.JetStream {
+  nats.jetstream(conn())
+}
+
+fn fresh(j: nats.JetStream, name: String, subjects: List[String]) -> nats.StreamConfig {
+  j.delete_stream(name) catch e {}
+  nats.stream(name, subjects)
+}
+
+// The server is 2.11 or newer.
+fn newer(nc: nats.Conn) -> Bool {
+  let v = nc.info().version.split(".")
+  (v[0].to_int() ?? 0) > 2 or (v[1].to_int() ?? 0) >= 11
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+// ---------------------------------------------------------------- messages made here
+
+fn test_publish_headers() {
+  let m = nats.msg("a", "x").expect_last_subject_seq_on("a.*", 4).with_ttl_ms(1_500)
+  assert_eq(m.header_value("Nats-Expected-Last-Subject-Sequence") ?? "", "4")
+  assert_eq(m.header_value("Nats-Expected-Last-Subject-Sequence-Subject") ?? "", "a.*")
+  assert_eq(m.header_value("Nats-TTL") ?? "", "2s")
+  assert_eq(nats.msg("a", "x").with_ttl_never().header_value("Nats-TTL") ?? "", "never")
+}
+
+fn test_reply_subjects_and_their_metadata() -> ! {
+  // A message with JetStream's reply subject, but not received: no
+  // connection to acknowledge on.
+  var m = nats.msg("a", "x")
+  m.reply = "$JS.ACK.S.C.1.2.3.4.5"
+  match m.ack() {
+    ok -> return Failed("acknowledged without a connection")
+    err(e) -> assert_eq(e.message, "nats: only a received message can be acknowledged")
+  }
+  // The newer form: a domain and an account hash first.
+  m.reply = "$JS.ACK.hub.ACCHASH.S.C.2.10.7.1797765607294000000.3.RANDOM"
+  let meta = m.metadata()?
+  assert_eq(meta.domain, "hub")
+  assert_eq(meta.stream, "S")
+  assert_eq(meta.consumer, "C")
+  assert_eq(meta.delivered, 2)
+  assert_eq(meta.stream_seq, 10)
+  assert_eq(meta.consumer_seq, 7)
+  assert_eq(meta.pending, 3)
+  m.reply = "$JS.ACK._.ACCHASH.S.C.2.10.7.1797765607294000000.3.RANDOM"
+  assert_eq(m.metadata()?.domain, "")
+  m.reply = "$JS.ACK.S.C.one.2.3.4.5"
+  match m.metadata() {
+    ok(_) -> return Failed("numbers that aren't")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+}
+
+// ---------------------------------------------------------------- where the API is
+
+fn test_domains_prefixes_and_time_limits() -> ! {
+  let nc = conn()
+  // No server in that domain.
+  match nats.jetstream_domain(nc, "nowhere").account_info() {
+    ok(_) -> return Failed("an account in a domain that isn't there")
+    err(e) -> {
+      assert_eq(kind_of(e), "Unavailable")
+      assert_eq(e.message, "nats: JetStream isn't enabled for this account, or no server answers")
+    }
+  }
+  // The usual API under its prefix, written with a trailing dot.
+  let p = nats.jetstream_prefix(nc, "$JS.API.")
+  assert_eq(p.prefix, "$JS.API")
+  assert_eq(p.account_info()?.limits.max_streams, -1)
+  let quick = js().with_timeout(1_500)
+  assert_eq(quick.timeout_ms, 1_500)
+  let _a = quick.account_info()?
+}
+
+fn test_direct_reads_need_allow_direct() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_NODIRECT", ["js.nodirect"]))?
+  let _p = j.publish("js.nodirect", "x")?
+  match j.direct_get("JS_NODIRECT", 1) {
+    ok(_) -> return Failed("a direct read without allow_direct")
+    err(e) -> assert_eq(e.message, "nats: no server answers direct reads of JS_NODIRECT (does it allow_direct?)")
+  }
+  // Bigger than the server takes.
+  var big = "x"
+  while big.len() < 2_000_000 {
+    big = big + big
+  }
+  match j.publish("js.nodirect", big) {
+    ok(_) -> return Failed("published more than the server takes")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  j.delete_stream("JS_NODIRECT")?
+}
+
+// ---------------------------------------------------------------- copies between streams
+
+fn test_mirrors_sources_republish_and_transforms() -> ! {
+  let j = js()
+  let _a = j.add_stream(fresh(j, "JS_QC", ["js.qc.>"]))?
+  let _b = j.add_stream(fresh(j, "JS_ON", ["js.on.>"]))?
+  for i in 0..3 {
+    let _x = j.publish("js.qc.sale", "qc {i}")?
+    let _y = j.publish("js.on.sale", "on {i}")?
+  }
+  // A mirror: an exact copy, from sequence 2.
+  var m = fresh(j, "JS_QC_COPY", [])
+  var from = nats.source("JS_QC")
+  from.start_seq = 2
+  m.mirror = from
+  let mi = j.add_stream(m)?
+  assert_eq((mi.config.mirror ?? nats.source("none")).name, "JS_QC")
+  assert_eq((mi.config.mirror ?? nats.source("none")).start_seq, 2)
+  // Sources: both provinces, Ontario's filtered.
+  var all = fresh(j, "JS_CANADA", [])
+  var on = nats.source("JS_ON")
+  on.filter_subject = "js.on.sale"
+  all.sources = [nats.source("JS_QC"), on]
+  let ai = j.add_stream(all)?
+  assert_eq(ai.config.sources.len(), 2)
+  assert_eq(ai.config.sources[1].filter_subject, "js.on.sale")
+  // Republished, with subjects rewritten as they're stored.
+  var r = fresh(j, "JS_REPUB", ["js.repub.>"])
+  // Republishing sees the subject as stored, after its transform.
+  r.republish = nats.Republish("js.stored.>", "js.echo.>", false)
+  r.subject_transform = nats.SubjectTransform("js.repub.>", "js.stored.>")
+  let ri = j.add_stream(r)?
+  assert_eq((ri.config.republish ?? nats.Republish("", "", true)).dest, "js.echo.>")
+  assert_eq((ri.config.subject_transform ?? nats.SubjectTransform("", "")).dest, "js.stored.>")
+  let echo = conn().subscribe("js.echo.>")?
+  time.sleep(100)
+  let _z = j.publish("js.repub.a", "hello")?
+  let got = echo.next_within(2_000)? ?? nats.msg("", "none")
+  assert_eq(got.text(), "hello")
+  assert_eq(j.get_msg("JS_REPUB", 1)?.subject, "js.stored.a")
+  // The copies catch up.
+  var tries = 0
+  while j.stream_info("JS_CANADA")?.state.messages < 6 and tries < 50 {
+    time.sleep(100)
+    tries += 1
+  }
+  let copy = j.stream_info("JS_QC_COPY")?
+  assert_eq((copy.mirror ?? nats.SourceInfo("none", -1, 0)).name, "JS_QC")
+  assert_eq(copy.state.messages, 2)
+  let canada = j.stream_info("JS_CANADA")?
+  assert_eq(canada.sources.len(), 2)
+  assert_eq(canada.state.messages, 6)
+  for s in ["JS_QC_COPY", "JS_CANADA", "JS_REPUB", "JS_QC", "JS_ON"] {
+    j.delete_stream(s)?
+  }
+}
+
+// ---------------------------------------------------------------- consumers
+
+fn test_backoff_between_tries() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_BACKOFF", ["js.backoff"]))?
+  var c = nats.consumer("retry")
+  c.backoff_ms = [100, 300]
+  c.max_deliver = 3
+  let info = j.add_consumer("JS_BACKOFF", c)?
+  assert_eq(info.config.backoff_ms.len(), 2)
+  assert_eq(info.config.backoff_ms[1], 300)
+  assert_eq(info.config.max_deliver, 3)
+  j.delete_stream("JS_BACKOFF")?
+}
+
+fn test_pinned_clients() -> ! {
+  let nc = conn()
+  let j = nats.jetstream(nc)
+  let _s = j.add_stream(fresh(j, "JS_PIN", ["js.pin"]))?
+  var c = nats.consumer("pinned")
+  c.priority_groups = ["jobs"]
+  c.priority_policy = "pinned_client"
+  c.priority_timeout_ms = 2_000
+  if newer(nc) {
+    let _c = j.add_consumer("JS_PIN", c)?
+    let _p = j.publish("js.pin", "x")?
+    var r = nats.pull(1, 500)
+    r.group = "jobs"
+    assert_eq(j.fetch_with("JS_PIN", "pinned", r)?.len(), 1)
+    j.unpin_consumer("JS_PIN", "pinned", "jobs")?
+  } else {
+    // Before 2.11: no priority groups, no unpinning.
+    match j.unpin_consumer("JS_PIN", "pinned", "jobs") {
+      ok -> return Failed("unpinned on an older server")
+      err(e) -> assert_eq(e.message != "", true)
+    }
+  }
+  j.delete_stream("JS_PIN")?
+}
+
+// ---------------------------------------------------------------- buckets copied and timed
+
+fn test_mirrored_and_sourced_buckets() -> ! {
+  let j = js()
+  for b in ["kv_mirror", "kv_sourced", "kv_origin"] {
+    j.delete_key_value(b) catch e {}
+  }
+  let origin = j.create_key_value(nats.key_value_config("kv_origin"))?
+  let _a = origin.put("montreal", "QC")?
+  var m = nats.key_value_config("kv_mirror")
+  m.mirror = nats.source("kv_origin")
+  let _mirror = j.create_key_value(m)?
+  var s = nats.key_value_config("kv_sourced")
+  s.sources = [nats.source("kv_origin")]
+  let _sourced = j.create_key_value(s)?
+  let info = j.stream_info("KV_kv_mirror")?
+  assert_eq((info.config.mirror ?? nats.source("none")).name, "KV_kv_origin")
+  assert_eq(info.config.mirror_direct, true)
+  assert_eq(j.stream_info("KV_kv_sourced")?.config.sources[0].name, "KV_kv_origin")
+  for b in ["kv_mirror", "kv_sourced", "kv_origin"] {
+    j.delete_key_value(b)?
+  }
+}
+
+fn test_keys_with_a_time_to_live() -> ! {
+  let nc = conn()
+  let j = nats.jetstream(nc)
+  j.delete_key_value("kv_ttl") catch e {}
+  var c = nats.key_value_config("kv_ttl")
+  c.history = 2
+  // Servers before 2.11 ignore it.
+  c.limit_marker_ttl_ms = 1_000
+  let kv = j.create_key_value(c)?
+  let _r = kv.create_with_ttl("session", "abc", 1_000)?
+  kv.delete("session")?
+  // Created again after its removal, with its time to live.
+  let _r2 = kv.create_with_ttl("session", "def", 1_000)?
+  assert_eq(kv.get("session")?.text(), "def")
+  if newer(nc) {
+    assert_eq(kv.status()?.limit_marker_ttl_ms, 1_000)
+    time.sleep(2_500)
+    match kv.get("session") {
+      ok(_) -> return Failed("still there after its time")
+      err(e) -> assert_eq(kind_of(e), "NotFound")
+    }
+  }
+  j.delete_key_value("kv_ttl")?
+}
+
+// ---------------------------------------------------------------- damaged objects
+
+// Writes an object's description by hand, as a damaged or odd one.
+fn describe(j: nats.JetStream, bucket: String, name: String, json: String) -> ! {
+  let subject = "$O.{bucket}.M." + base64.encode(name.to_bytes()).replace("+", "-").replace("/", "_")
+  let _a = j.publish_msg(nats.msg(subject, json).with_rollup("sub"))?
+}
+
+fn test_damaged_objects_are_refused() -> ! {
+  let j = js()
+  j.delete_object_store("obj_damaged") catch e {}
+  let s = j.create_object_store(nats.object_store_config("obj_damaged"))?
+  let good = s.put_string("good", "twelve bytes")?
+  // Its data is gone.
+  describe(j, "obj_damaged", "missing", "\{\"name\":\"missing\",\"bucket\":\"obj_damaged\",\"nuid\":\"NOTHERE\",\"size\":5,\"chunks\":1,\"digest\":\"x\"}")?
+  // Another object's data, with the wrong size, then the wrong hash.
+  describe(j, "obj_damaged", "size", "\{\"name\":\"size\",\"bucket\":\"obj_damaged\",\"nuid\":\"{good.nuid}\",\"size\":99,\"chunks\":1,\"digest\":\"{good.digest}\"}")?
+  describe(j, "obj_damaged", "hash", "\{\"name\":\"hash\",\"bucket\":\"obj_damaged\",\"nuid\":\"{good.nuid}\",\"size\":12,\"chunks\":1,\"digest\":\"SHA-256=wrong\"}")?
+  describe(j, "obj_damaged", "garbage", "not a description")?
+  let _bin = s.put_bytes("binary", nats.msg_bytes("", crypto.sha256("x".to_bytes())).data)?
+  for c in ["missing=nats: object missing's data is missing", "size=nats: object size has 12 bytes in 1 chunks, its description says 99 in 1", "hash=nats: object hash's data doesn't match its SHA-256", "garbage=nats: an object description this client can't read"] {
+    let name = c.split("=")[0]
+    match s.get(name) {
+      ok(_) -> return Failed("read the damaged {name}")
+      err(e) -> assert_eq(e.message, c.slice(name.len() + 1, c.len()))
+    }
+  }
+  match s.get_string("binary") {
+    ok(_) -> return Failed("bytes read as text")
+    err(e) -> assert_eq(e.message, "nats: object binary isn't text")
+  }
+  j.delete_object_store("obj_damaged")?
+}
+
+// The data fits, its description doesn't: the data goes too.
+fn test_a_description_that_doesnt_fit() -> ! {
+  let j = js()
+  var size = 3_000
+  while size < 4_096 {
+    j.delete_object_store("obj_tight") catch e {}
+    var c = nats.object_store_config("obj_tight")
+    c.max_bytes = 4_096
+    let s = j.create_object_store(c)?
+    match s.put_bytes("x", crypto.random_bytes(size)) {
+      ok(_) -> {}
+      err(_) -> assert_eq(s.status()?.size, 0)
+    }
+    size += 64
+  }
+  j.delete_object_store("obj_tight")?
+}
+
+fn test_a_full_store_keeps_nothing_half_written() -> ! {
+  let j = js()
+  j.delete_object_store("obj_full") catch e {}
+  var c = nats.object_store_config("obj_full")
+  c.max_bytes = 4_096
+  let s = j.create_object_store(c)?
+  match s.put_bytes("big", crypto.random_bytes(64 * 1024)) {
+    ok(_) -> return Failed("stored more than the store holds")
+    err(e) -> assert_eq(e.message != "", true)
+  }
+  assert_eq(s.list()?.len(), 0)
+  // A watcher with nothing new says so.
+  let w = s.watch()?
+  assert_eq(w.ready_within(5_000), true)
+  match w.next_within(100)? {
+    some(_) -> return Failed("a change in an empty store")
+    none -> {}
+  }
+  w.stop()
+  j.delete_object_store("obj_full")?
+}
+
+// ---------------------------------------------------------------- services
+
+fn test_a_service_on_a_closed_connection() -> ! {
+  let nc = conn()
+  nc.close()
+  match nats.add_service(nc, nats.service("svc_closed", "1.0.0")) {
+    ok(_) -> return Failed("a service on a closed connection")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  match nats.add_service(conn(), nats.service("svc_v", "1.0.0-a_b")) {
+    ok(_) -> return Failed("an underscore in a prerelease")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+}

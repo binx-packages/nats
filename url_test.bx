@@ -1,0 +1,290 @@
+// Reading addresses and settings: no server needed.
+
+import nats
+
+fn parsed(url: String) -> nats.Config {
+  nats.parse_url(url) ?? panic("refused: {url}")
+}
+
+fn refusal(url: String) -> String {
+  match nats.parse_url(url) {
+    ok(_) -> "accepted"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ addresses
+
+fn test_one_server_with_the_default_port() {
+  let c = parsed("nats://localhost")
+  assert_eq(c.servers.len(), 1)
+  assert_eq(c.servers[0].host, "localhost")
+  assert_eq(c.servers[0].port, 4222)
+  assert_eq(c.servers[0].secure, false)
+}
+
+fn test_several_servers() {
+  let c = parsed("nats://nats1.montreal.example:4223, tls://nats2.montreal.example,nats://[::1]:4224/")
+  assert_eq(c.servers.len(), 3)
+  assert_eq(c.servers[0].port, 4223)
+  assert_eq(c.servers[1].secure, true)
+  assert_eq(c.servers[1].port, 4222)
+  assert_eq(c.servers[2].host, "::1")
+  assert_eq(c.servers[2].port, 4224)
+  assert_eq(nats.server_url(c.servers[2]), "nats://[::1]:4224")
+  assert_eq(nats.server_url(c.servers[1]), "tls://nats2.montreal.example:4222")
+  // Empty parts are skipped.
+  assert_eq(parsed("nats://a,,nats://b,").servers.len(), 2)
+}
+
+fn test_a_user_password_and_token() {
+  let c = parsed("nats://ana:s3cr%25t%40pass@localhost")
+  assert_eq(c.user, "ana")
+  assert_eq(c.password, "s3cr%t@pass")
+  let t = parsed("nats://montreal-token@localhost")
+  assert_eq(t.token, "montreal-token")
+  assert_eq(t.user, "")
+}
+
+fn test_ipv6_without_a_port() {
+  let c = parsed("nats://[fe80::1]")
+  assert_eq(c.servers[0].host, "fe80::1")
+  assert_eq(c.servers[0].port, 4222)
+}
+
+fn test_addresses_refused() {
+  assert_eq(refusal("http://localhost"), "nats: an address starts with nats://, tls://, ws:// or wss://, got http://localhost")
+  assert_eq(refusal(""), "nats: no server in the address")
+  assert_eq(refusal(" , "), "nats: no server in the address")
+  assert_eq(refusal("nats://"), "nats: no host in nats://")
+  assert_eq(refusal("nats://:4222"), "nats: no host in nats://:4222")
+  assert_eq(refusal("nats://localhost:0"), "nats: port is a number from 1 to 65535, got 0")
+  assert_eq(refusal("nats://localhost:nope"), "nats: port is a number from 1 to 65535, got nope")
+  assert_eq(refusal("nats://[::1"), "nats: an IPv6 address needs its ], got nats://[::1")
+  assert_eq(refusal("nats://[::1]x"), "nats: what follows the host isn't a port in nats://[::1]x")
+  assert_eq(refusal("nats://[::1]:70000"), "nats: port is a number from 1 to 65535, got 70000")
+}
+
+fn test_a_password_never_shows_in_a_refusal() {
+  let r = refusal("http://ana:s3cret@localhost")
+  assert_eq(r, "nats: an address starts with nats://, tls://, ws:// or wss://, got http://[hidden]@localhost")
+  assert_eq(nats.visible("ana:s3cret@localhost"), "[hidden]@localhost")
+  assert_eq(nats.visible("nats://localhost"), "nats://localhost")
+}
+
+fn test_escapes() {
+  assert_eq(refusal("nats://a%4@localhost"), "nats: a % in the address isn't followed by two hex digits")
+  assert_eq(refusal("nats://a%zz@localhost"), "nats: a % in the address isn't followed by two hex digits")
+  assert_eq(refusal("nats://a%ff@localhost"), "nats: the address isn't valid UTF-8 once decoded")
+  assert_eq(parsed("nats://%41%62%6a@localhost").token, "Abj")
+}
+
+// ================================================================ settings
+
+fn test_the_defaults() {
+  let c = parsed("nats://localhost")
+  assert_eq(c.name, "")
+  assert_eq(c.echo, true)
+  assert_eq(c.verbose, false)
+  assert_eq(c.pedantic, false)
+  assert_eq(c.ping_interval, 120_000)
+  assert_eq(c.max_pings_out, 2)
+  assert_eq(c.connect_timeout, 2_000)
+  assert_eq(c.timeout, 10_000)
+  assert_eq(c.reconnect, true)
+  assert_eq(c.max_reconnects, 60)
+  assert_eq(c.reconnect_wait, 2_000)
+  assert_eq(c.reconnect_jitter, 100)
+  assert_eq(c.reconnect_jitter_tls, 1_000)
+  assert_eq(c.reconnect_buffer, 8_388_608)
+  assert_eq(c.retry_on_failed_connect, false)
+  assert_eq(c.randomize, true)
+  assert_eq(c.use_discovered, true)
+  assert_eq(c.drain_timeout, 30_000)
+  assert_eq(c.inbox_prefix, "_INBOX")
+  assert_eq(c.pending_msgs, 524_288)
+  assert_eq(c.pending_bytes, 67_108_864)
+  assert_eq(c.tls_first, false)
+}
+
+fn test_every_setting() {
+  let c = parsed("nats://localhost?name=orders%20service&token=t&no_echo=true&verbose=true&pedantic=true&ping_interval=5000&max_pings_out=4&connect_timeout=1500&timeout=3000&reconnect=false&max_reconnects=-1&reconnect_wait=250&reconnect_jitter=50&reconnect_buffer=0&retry_on_failed_connect=true&no_randomize=true&ignore_discovered=true&drain_timeout=1000&inbox_prefix=_MY.inbox&pending_msgs=10&pending_bytes=1000&cacertfile=ca.pem&certfile=c.pem&keyfile=c.key&tls_first=true")
+  assert_eq(c.name, "orders service")
+  assert_eq(c.token, "t")
+  assert_eq(c.echo, false)
+  assert_eq(c.verbose, true)
+  assert_eq(c.pedantic, true)
+  assert_eq(c.ping_interval, 5_000)
+  assert_eq(c.max_pings_out, 4)
+  assert_eq(c.connect_timeout, 1_500)
+  assert_eq(c.timeout, 3_000)
+  assert_eq(c.reconnect, false)
+  assert_eq(c.max_reconnects, -1)
+  assert_eq(c.reconnect_wait, 250)
+  assert_eq(c.reconnect_jitter, 50)
+  assert_eq(c.reconnect_jitter_tls, 50)
+  assert_eq(c.reconnect_buffer, 0)
+  assert_eq(c.retry_on_failed_connect, true)
+  assert_eq(c.randomize, false)
+  assert_eq(c.use_discovered, false)
+  assert_eq(c.drain_timeout, 1_000)
+  assert_eq(c.inbox_prefix, "_MY.inbox")
+  assert_eq(c.pending_msgs, 10)
+  assert_eq(c.pending_bytes, 1_000)
+  assert_eq(c.ca, "ca.pem")
+  assert_eq(c.cert, "c.pem")
+  assert_eq(c.key, "c.key")
+  assert_eq(c.tls_first, true)
+  // tls_first makes every server TLS.
+  assert_eq(c.servers[0].secure, true)
+  // A setting without a value, and one that's empty.
+  assert_eq(parsed("nats://localhost?&name").name, "")
+}
+
+fn test_settings_refused() {
+  assert_eq(refusal("nats://localhost?colour=blue"), "nats: no setting named colour (see the README for the list)")
+  assert_eq(refusal("nats://localhost?no_echo=yes"), "nats: no_echo is true or false, got yes")
+  assert_eq(refusal("nats://localhost?ping_interval=0"), "nats: ping_interval is a number from 1 to 86400000, got 0")
+  assert_eq(refusal("nats://localhost?max_reconnects=-2"), "nats: max_reconnects is a number from -1 to 1000000, got -2")
+  assert_eq(refusal("nats://localhost?inbox_prefix="), "nats: inbox_prefix is a subject without wildcards, got ")
+  assert_eq(refusal("nats://localhost?inbox_prefix=a.*"), "nats: inbox_prefix is a subject without wildcards, got a.*")
+  assert_eq(refusal("nats://localhost?inbox_prefix=a.>"), "nats: inbox_prefix is a subject without wildcards, got a.>")
+  assert_eq(refusal("nats://localhost?inbox_prefix=a%20b"), "nats: inbox_prefix is a subject without wildcards, got a b")
+  assert_eq(refusal("nats://localhost?inbox_prefix=a."), "nats: inbox_prefix is a subject without wildcards, got a.")
+  assert_eq(refusal("nats://localhost?certfile=c.pem"), "nats: a client certificate needs both certfile and keyfile")
+  assert_eq(refusal("nats://localhost?keyfile=c.key"), "nats: a client certificate needs both certfile and keyfile")
+  assert_eq(refusal("nats://localhost?name=%zz"), "nats: a % in the address isn't followed by two hex digits")
+}
+
+fn test_connect_refuses_a_bad_address() {
+  match nats.connect("redis://localhost") {
+    ok(_) -> panic("a redis address was accepted")
+    err(e) -> assert_eq(e.message, "nats: an address starts with nats://, tls://, ws:// or wss://, got redis://localhost")
+  }
+}
+
+// ================================================================ subjects
+
+fn subject_refusal(s: String, wildcards: Bool) -> String {
+  match nats.check_subject(s, wildcards) {
+    ok -> "accepted"
+    err(e) -> e.message
+  }
+}
+
+fn test_subjects() {
+  assert_eq(subject_refusal("orders.montreal", false), "accepted")
+  assert_eq(subject_refusal("orders.*.paid", true), "accepted")
+  assert_eq(subject_refusal("orders.>", true), "accepted")
+  assert_eq(subject_refusal("", false), "nats: a subject can't be empty")
+  assert_eq(subject_refusal("orders..paid", false), "nats: a subject has no empty token (two dots, or a dot at an end): orders..paid")
+  assert_eq(subject_refusal(".orders", false), "nats: a subject has no empty token (two dots, or a dot at an end): .orders")
+  assert_eq(subject_refusal("orders.*", false), "nats: wildcards (* and >) are for subscribing, not publishing: orders.*")
+  assert_eq(subject_refusal("orders.>.paid", true), "nats: > is only the last token of a subject: orders.>.paid")
+  // A subject can never add a command of its own.
+  assert_eq(subject_refusal("orders\r\nPUB evil 1", false), "nats: a subject can't contain spaces or control characters: orders??PUB evil 1")
+  assert_eq(subject_refusal("orders montreal", false), "nats: a subject can't contain spaces or control characters: orders montreal")
+  let del = (Bytes.from_list([97, 127]) ?? "".to_bytes()).to_string() ?? ""
+  assert_eq(subject_refusal(del, false), "nats: a subject can't contain spaces or control characters: a?")
+}
+
+fn test_a_long_subject_is_cut_in_messages() {
+  var long = "a"
+  while long.len() < 300 {
+    long = long + long
+  }
+  let shown = nats.visible_subject(long)
+  assert_eq(shown.len(), 200)
+}
+
+fn test_header_names_and_values() {
+  var h: Map[String, List[String]] = {}
+  h["Bad Name"] = ["x"]
+  match nats.encode_headers(h) {
+    ok(_) -> panic("a header name with a space")
+    err(e) -> assert_eq(e.message, "nats: a header name can't contain spaces or control characters: Bad Name")
+  }
+  var colon: Map[String, List[String]] = {}
+  colon["a:b"] = ["x"]
+  match nats.encode_headers(colon) {
+    ok(_) -> panic("a header name with a colon")
+    err(e) -> assert_eq(e.message, "nats: a header name can't be empty or contain a colon: a:b")
+  }
+  var empty: Map[String, List[String]] = {}
+  empty[""] = ["x"]
+  match nats.encode_headers(empty) {
+    ok(_) -> panic("an empty header name")
+    err(e) -> assert_eq(e.message, "nats: a header name can't be empty or contain a colon: ")
+  }
+  var broken: Map[String, List[String]] = {}
+  broken["City"] = ["Montreal\r\nX-Evil: 1"]
+  match nats.encode_headers(broken) {
+    ok(_) -> panic("a header value with a line break")
+    err(e) -> assert_eq(e.message, "nats: a header value can't contain a line break (header City)")
+  }
+}
+
+fn test_headers_read_back() {
+  let h = nats.decode_headers("NATS/1.0 503 No Responders\r\nA: 1\r\nA:  2 \r\n\r\n".to_bytes()) ?? panic("not read")
+  assert_eq(h.status, 503)
+  assert_eq(h.description, "No Responders")
+  assert_eq((h.headers["A"] ?? []).join(","), "1,2")
+  let plain = nats.decode_headers("NATS/1.0\r\n\r\n".to_bytes()) ?? panic("not read")
+  assert_eq(plain.status, 0)
+  assert_eq(plain.headers.len(), 0)
+  match nats.decode_headers("HTTP/1.1\r\n\r\n".to_bytes()) {
+    ok(_) -> panic("not NATS headers")
+    err(e) -> assert_eq(e.message, "nats: headers that don't start with NATS/1.0")
+  }
+  match nats.decode_headers("NATS/1.0\r\nno colon\r\n\r\n".to_bytes()) {
+    ok(_) -> panic("a line without a name")
+    err(e) -> assert_eq(e.message, "nats: a header line without a name: no colon")
+  }
+}
+
+fn test_inboxes() {
+  let a = nats.nuid()
+  assert_eq(a.len(), 22)
+  assert_eq(a == nats.nuid(), false)
+}
+
+fn test_server_errors_and_their_kinds() {
+  let kinds = [
+    nats.server_error("Authorization Violation"),
+    nats.server_error("Permissions Violation for Publish to \"x\""),
+    nats.server_error("Maximum Payload Violation"),
+    nats.server_error("Stale Connection"),
+  ]
+  var names: List[String] = []
+  for e in kinds {
+    names.push(match e.kind {
+      Unauthorized -> "Unauthorized"
+      Forbidden -> "Forbidden"
+      Invalid -> "Invalid"
+      Failed -> "Failed"
+      _ -> "other"
+    })
+  }
+  assert_eq(names.join(","), "Unauthorized,Forbidden,Invalid,Failed")
+  assert_eq(nats.unquote(" 'Stale Connection' "), "Stale Connection")
+  assert_eq(nats.unquote("'"), "'")
+  assert_eq(nats.last_index("a:b:c", ":") ?? -1, 3)
+  assert_eq(nats.last_index("abc", ":") ?? -1, -1)
+}
+
+fn test_upper_case_escapes() {
+  assert_eq(parsed("nats://%4A%4b@localhost").token, "JK")
+}
+
+fn test_messages_made_here() {
+  let m = nats.msg_bytes("orders.new", "x".to_bytes())
+  assert_eq(m.subject, "orders.new")
+  assert_eq(m.text(), "x")
+  // A header set to no values has none.
+  var empty = nats.msg("a", "b")
+  empty.headers["City"] = []
+  assert_eq(empty.header_value("City") ?? "none", "none")
+  // Data that isn't text reads as "".
+  let binary = nats.msg_bytes("a", Bytes.from_list([255, 254]) ?? "".to_bytes())
+  assert_eq(binary.text(), "")
+}

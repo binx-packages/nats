@@ -1,0 +1,706 @@
+/*
+  JetStream answers a real server rarely gives: pretend servers, written
+  here, answer each API request the way a case needs (garbage, odd
+  statuses, missing headers, a consumer whose messages skip). No Docker
+  needed. Ports 25900 to 25999.
+*/
+
+import nats
+import net
+import time
+
+// ================================================================ a pretend JetStream server
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+fn info(extra: String) -> String {
+  "INFO \{\"server_id\":\"FAKE\",\"version\":\"2.12.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"client_id\":7{extra}}\r\n"
+}
+
+/*
+  A client connection seen from the server. A process reads it: each line
+  the client sends comes through `lines`, and the data after a PUB or HPUB
+  line comes next, as "DATA:" and the data.
+*/
+type Wire {
+  c: net.Conn
+  lines: Channel[String]
+
+  // The next line, without its \r\n; "" once the client closed.
+  fn line(self) -> String {
+    self.lines.receive_within(5_000) ?? ""
+  }
+
+  // Lines until one starts with `prefix` (that one included).
+  fn until(self, prefix: String) -> List[String] {
+    var out: List[String] = []
+    while true {
+      let l = self.line()
+      out.push(l)
+      if l == "" or l.starts_with(prefix) {
+        return out
+      }
+    }
+  }
+
+  // The data after the PUB line just read.
+  fn data(self) -> String {
+    let d = self.line()
+    if d.starts_with("DATA:") {
+      return d.slice(5, d.len())
+    }
+    "no data: {d}"
+  }
+
+  fn send(self, text: String) {
+    let _ = self.c.write(text)
+  }
+}
+
+fn wire(c: net.Conn) -> Wire {
+  let lines: Channel[String] = channel()
+  spawn read_lines(c, lines)
+  Wire(c, lines)
+}
+
+fn read_lines(c: net.Conn, out: Channel[String]) {
+  var buf = ""
+  // The size of the data still to come after a PUB line, or -1.
+  var want = -1
+  while true {
+    if want >= 0 {
+      if buf.len() >= want + 2 {
+        out.send("DATA:" + buf.slice(0, want))
+        buf = buf.slice(want + 2, buf.len())
+        want = -1
+        continue
+      }
+    } else {
+      match buf.find("\r\n") {
+        some(at) -> {
+          let l = buf.slice(0, at)
+          buf = buf.slice(at + 2, buf.len())
+          out.send(l)
+          if l.starts_with("PUB ") or l.starts_with("HPUB ") {
+            let parts = l.split(" ")
+            want = parts[parts.len() - 1].to_int() ?? 0
+          }
+          continue
+        }
+        none -> {}
+      }
+    }
+    match c.read_bytes() {
+      some(b) -> buf = buf + (b.to_string() ?? "")
+      none -> {
+        out.close()
+        return
+      }
+    }
+  }
+}
+
+// Accepts a client, greets it, and answers its first PING: logged in.
+fn greet(l: net.Listener, extra: String) -> Wire {
+  let c = l.accept() ?? panic("no client")
+  let w = wire(c)
+  w.send(info(extra))
+  let _ = w.until("PING")
+  w.send("PONG\r\n")
+  w
+}
+
+/*
+  Serves one client: answers its pings, remembers its subscriptions, and
+  for each message published with a reply subject, writes what `answer`
+  gives for (subject, reply, data), with SID replaced by the id of the
+  subscription the reply goes to. "" stays silent; "CLOSE" hangs up.
+*/
+fn serve(l: net.Listener, answer: fn(String, String, String) -> String) {
+  let w = greet(l, ",\"jetstream\":true")
+  var subs: Map[String, String] = {}
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    if line == "PING" {
+      w.send("PONG\r\n")
+      continue
+    }
+    let parts = line.split(" ")
+    if parts[0] == "SUB" {
+      subs[parts[1]] = parts[parts.len() - 1]
+      continue
+    }
+    if (parts[0] == "PUB" or parts[0] == "HPUB") and parts.len() >= 4 {
+      let data = w.data()
+      let reply = parts[2]
+      let text = answer(parts[1], reply, data)
+      if text == "CLOSE" {
+        w.c.close()
+        return
+      }
+      w.send(text.replace("SID", sid_for(subs, reply)))
+    }
+  }
+}
+
+// The subscription a reply subject reaches: its own, or its prefix's `*`.
+fn sid_for(subs: Map[String, String], reply: String) -> String {
+  match subs[reply] {
+    some(sid) -> return sid
+    none -> {}
+  }
+  for subject in subs.keys() {
+    if subject.ends_with(".*") and reply.starts_with(subject.slice(0, subject.len() - 1)) {
+      return subs[subject] ?? "0"
+    }
+  }
+  "0"
+}
+
+// A message with this text to `reply`.
+fn text_to(reply: String, text: String) -> String {
+  "MSG {reply} SID {text.len()}\r\n{text}\r\n"
+}
+
+// A message with headers (a status, then "Name: value" lines).
+fn headers_to(reply: String, status: String, headers: List[String], text: String) -> String {
+  var h = "NATS/1.0"
+  if status != "" {
+    h = h + " " + status
+  }
+  h = h + "\r\n"
+  for x in headers {
+    h = h + x + "\r\n"
+  }
+  h = h + "\r\n"
+  "HMSG {reply} SID {h.len()} {h.len() + text.len()}\r\n{h}{text}\r\n"
+}
+
+fn client(port: Int, settings: String) -> nats.Conn {
+  nats.connect("nats://127.0.0.1:{port}?reconnect_wait=10&{settings}") ?? panic("can't connect to the pretend server")
+}
+
+fn js_on(port: Int, settings: String) -> nats.JetStream {
+  nats.jetstream(client(port, settings))
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Forbidden -> "Forbidden"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+// ================================================================ the API's answers
+
+fn garbage(subject: String, reply: String, data: String) -> String {
+  var long = "not json at all "
+  while long.len() < 300 {
+    long = long + long
+  }
+  text_to(reply, long)
+}
+
+fn test_an_answer_that_isnt_json() {
+  let l = listen(25900)
+  spawn serve(l, garbage)
+  let j = js_on(25900, "")
+  match j.stream_info("S") {
+    ok(_) -> panic("read garbage")
+    err(e) -> {
+      assert_eq(kind_of(e), "Failed")
+      assert_eq(e.message.starts_with("nats: JetStream answered something that isn't JSON: not json"), true)
+      // Cut short.
+      assert_eq(e.message.len() < 300, true)
+    }
+  }
+}
+
+fn errors_by_code(subject: String, reply: String, data: String) -> String {
+  let parts = subject.split(".")
+  let code = parts[parts.len() - 1]
+  text_to(reply, "\{\"error\":\{\"code\":{code},\"err_code\":1,\"description\":\"code {code}\"}}")
+}
+
+fn test_api_error_codes() {
+  let l = listen(25901)
+  spawn serve(l, errors_by_code)
+  let j = js_on(25901, "")
+  for pair in ["503=Unavailable", "401=Forbidden", "403=Forbidden", "500=Failed", "400=Invalid", "404=NotFound", "409=Conflict"] {
+    let code = pair.split("=")[0]
+    match j.stream_info(code) {
+      ok(_) -> panic("no error for {code}")
+      err(e) -> {
+        assert_eq(kind_of(e), pair.split("=")[1])
+        assert_eq(e.message, "nats: JetStream: code {code}")
+        assert_eq(e.fields["code"] ?? "", code)
+      }
+    }
+  }
+}
+
+// Valid JSON, but not the shape asked for: every reader refuses it.
+fn wrong_shape(subject: String, reply: String, data: String) -> String {
+  if subject.contains("MSG.GET.BAD64") {
+    return text_to(reply, "\{\"message\":\{\"subject\":\"a\",\"seq\":1,\"data\":\"!!!\"}}")
+  }
+  if subject.contains("MSG.GET.BADHDR") {
+    return text_to(reply, "\{\"message\":\{\"subject\":\"a\",\"seq\":1,\"hdrs\":\"!!!\"}}")
+  }
+  if subject.contains("MSG.GET.HDR") {
+    // Base64 of "hello": headers that aren't NATS headers.
+    return text_to(reply, "\{\"message\":\{\"subject\":\"a\",\"seq\":1,\"hdrs\":\"aGVsbG8=\"}}")
+  }
+  if subject.starts_with("orders") {
+    return text_to(reply, "\{\"seq\":1}")
+  }
+  // Every field is optional here: a field of the wrong type, then.
+  if subject.ends_with(".INFO") {
+    return text_to(reply, "\{\"memory\":\"lots\"}")
+  }
+  text_to(reply, "\{\"total\":\"many\",\"state\":3,\"message\":[],\"config\":1}")
+}
+
+fn test_answers_of_the_wrong_shape() {
+  let l = listen(25902)
+  spawn serve(l, wrong_shape)
+  let j = js_on(25902, "")
+  let cases = [
+    "stream=nats: JetStream sent stream information this client can't read",
+    "subjects=nats: JetStream sent subjects this client can't read",
+    "names=nats: JetStream sent names this client can't read",
+    "streams=nats: JetStream sent a list this client can't read",
+    "account=nats: JetStream sent account information this client can't read",
+    "consumer_names=nats: JetStream sent names this client can't read",
+    "consumers=nats: JetStream sent a list this client can't read",
+    "consumer=nats: JetStream sent consumer information this client can't read",
+    "msg=nats: JetStream sent a stored message this client can't read",
+    "bad64=nats: a stored message whose data isn't base64",
+    "badhdr=nats: a stored message whose headers aren't base64",
+    "hdr=nats: headers that don't start with NATS/1.0",
+    "ack=nats: an acknowledgement this client can't read: \{\"seq\":1}",
+  ]
+  for c in cases {
+    let what = c.split("=")[0]
+    let want = c.slice(what.len() + 1, c.len())
+    assert_eq(wrong(j, what), want)
+  }
+}
+
+fn wrong(j: nats.JetStream, what: String) -> String {
+  match ask(j, what) {
+    ok(v) -> "no failure: {v}"
+    err(e) -> e.message
+  }
+}
+
+fn ask(j: nats.JetStream, what: String) -> String! {
+  match what {
+    "stream" -> j.stream_info("S")?.config.name
+    "subjects" -> "{j.stream_subjects("S", ">")?.len()}"
+    "names" -> j.stream_names("")?.join(",")
+    "streams" -> "{j.streams()?.len()}"
+    "account" -> "{j.account_info()?.streams}"
+    "consumer_names" -> j.consumer_names("S")?.join(",")
+    "consumers" -> "{j.consumers("S")?.len()}"
+    "consumer" -> j.consumer_info("S", "C")?.name
+    "msg" -> j.get_msg("S", 1)?.subject
+    "bad64" -> j.get_msg("BAD64", 1)?.subject
+    "badhdr" -> j.get_msg("BADHDR", 1)?.subject
+    "hdr" -> j.get_msg("HDR", 1)?.subject
+    _ -> "{j.publish("orders.new", "x")?.seq}"
+  }
+}
+
+// ================================================================ direct reads and cluster details
+
+fn odd_direct(subject: String, reply: String, data: String) -> String {
+  if subject.ends_with(".TIMEOUT") {
+    return headers_to(reply, "408 Request Timeout", [], "")
+  }
+  if subject.ends_with(".NOSUBJECT") {
+    return headers_to(reply, "", ["Nats-Sequence: 1"], "x")
+  }
+  if subject.ends_with(".NOSEQ") {
+    return headers_to(reply, "", ["Nats-Subject: a"], "x")
+  }
+  // Stream information with copies on three servers.
+  text_to(reply, "\{\"config\":\{\"name\":\"S\"},\"state\":\{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"last_seq\":0},\"cluster\":\{\"name\":\"qc\",\"leader\":\"n1\",\"replicas\":[\{\"name\":\"n2\",\"current\":true,\"active\":2000000,\"lag\":3}]}}")
+}
+
+fn test_odd_direct_reads_and_cluster_details() -> ! {
+  let l = listen(25903)
+  spawn serve(l, odd_direct)
+  let j = js_on(25903, "")
+  for c in ["TIMEOUT=nats: JetStream: 408 Request Timeout", "NOSUBJECT=nats: a direct read without Nats-Subject", "NOSEQ=nats: a direct read without Nats-Sequence"] {
+    let what = c.split("=")[0]
+    match j.direct_get_last("S", "x.{what}") {
+      ok(_) -> panic("read {what}")
+      err(e) -> assert_eq(e.message, c.slice(what.len() + 1, c.len()))
+    }
+  }
+  let info = j.stream_info("S")?
+  assert_eq(info.cluster.name, "qc")
+  assert_eq(info.cluster.leader, "n1")
+  assert_eq(info.cluster.replicas[0].name, "n2")
+  assert_eq(info.cluster.replicas[0].current, true)
+  assert_eq(info.cluster.replicas[0].active_ms, 2)
+  assert_eq(info.cluster.replicas[0].lag, 3)
+}
+
+// ================================================================ pulling
+
+fn consumer_json(name: String, pending: Int) -> String {
+  "\{\"stream_name\":\"S\",\"name\":\"{name}\",\"config\":\{\"durable_name\":\"{name}\"},\"num_pending\":{pending}}"
+}
+
+// A data message for a pull, with JetStream's reply subject.
+fn data_to(reply: String, stream_seq: Int, consumer_seq: Int, pending: Int, text: String) -> String {
+  "MSG orders.new SID $JS.ACK.S.C.1.{stream_seq}.{consumer_seq}.1797765607294000000.{pending} {text.len()}\r\n{text}\r\n".replace("MSG orders.new", "MSG {reply}")
+}
+
+// Answers each consumer's pulls in its own way.
+fn pulls(subject: String, reply: String, data: String) -> String {
+  if subject.contains("CONSUMER.INFO") or subject.contains("CONSUMER.CREATE") {
+    let parts = subject.split(".")
+    return text_to(reply, consumer_json(parts[parts.len() - 1], 3))
+  }
+  if subject.contains("CONSUMER.DELETE") {
+    return text_to(reply, "\{\"success\":true}")
+  }
+  if not subject.contains("MSG.NEXT") {
+    return ""
+  }
+  let parts = subject.split(".")
+  let c = parts[parts.len() - 1]
+  match c {
+    "PINNED" -> headers_to(reply, "423 Nats-Pin-Id mismatch", [], "")
+    "BAD" -> headers_to(reply, "400 Bad Request", [], "")
+    "ODD" -> headers_to(reply, "418 Teapot", [], "")
+    "BUSY" -> headers_to(reply, "409 Exceeded MaxWaiting", [], "")
+    "LEADER" -> data_to(reply, 1, 1, 1, "one") + headers_to(reply, "409 Leadership Change", [], "")
+    "GONE" -> data_to(reply, 1, 1, 1, "one") + headers_to(reply, "409 Consumer Deleted", [], "")
+    "BEAT" -> headers_to(reply, "100 Idle Heartbeat", [], "") + data_to(reply, 1, 1, 0, "after a beat")
+    "HANGUP" -> "CLOSE"
+    // Says far more were owed than asked.
+    "OWED" -> headers_to(reply, "408 Request Timeout", ["Nats-Pending-Messages: 1000"], "")
+    "SILENT" -> ""
+    _ -> ""
+  }
+}
+
+fn fetched(j: nats.JetStream, consumer: String) -> String {
+  match j.fetch("S", consumer, 5, 300) {
+    ok(msgs) -> {
+      var texts: List[String] = []
+      for m in msgs {
+        texts.push(m.text())
+      }
+      "got [{texts.join(",")}]"
+    }
+    err(e) -> "{kind_of(e)}: {e.message}"
+  }
+}
+
+fn test_what_a_pull_can_answer() {
+  let l = listen(25904)
+  spawn serve(l, pulls)
+  let j = js_on(25904, "")
+  assert_eq(fetched(j, "PINNED"), "Conflict: nats: JetStream: Nats-Pin-Id mismatch (another client is pinned)")
+  assert_eq(fetched(j, "BAD"), "Invalid: nats: JetStream: Bad Request")
+  assert_eq(fetched(j, "ODD"), "Failed: nats: JetStream: 418 Teapot")
+  assert_eq(fetched(j, "BUSY"), "Conflict: nats: JetStream: Exceeded MaxWaiting")
+  // A request that ends early keeps what came; so does one whose
+  // consumer went, once something came.
+  assert_eq(fetched(j, "LEADER"), "got [one]")
+  assert_eq(fetched(j, "GONE"), "got [one]")
+  assert_eq(fetched(j, "BEAT"), "got [after a beat]")
+  // Nothing at all: the time is up.
+  assert_eq(fetched(j, "SILENT"), "got []")
+}
+
+fn test_a_fetch_whose_connection_ends() {
+  let l = listen(25905)
+  spawn serve(l, pulls)
+  let j = js_on(25905, "reconnect=false")
+  assert_eq(fetched(j, "HANGUP"), "got []")
+}
+
+fn test_a_fetch_that_cant_be_sent() {
+  let l = listen(25906)
+  spawn serve(l, pulls)
+  let j = nats.jetstream_prefix(client(25906, ""), "bad prefix.")
+  assert_eq(fetched(j, "C").starts_with("Invalid: "), true)
+}
+
+fn test_consuming_through_odd_answers() -> ! {
+  let l = listen(25907)
+  spawn serve(l, pulls)
+  let j = js_on(25907, "")
+  var o = nats.consume_options()
+  o.batch = 4
+  o.expires_ms = 400
+  o.heartbeat_ms = 100
+  // Heartbeats missed and more owed than asked: it keeps asking.
+  let silent = j.consume_with("S", "SILENT", o)?
+  time.sleep(500)
+  assert_eq((silent.next_within(10) ?? nats.msg("", "nothing")).text(), "nothing")
+  silent.stop()
+  let owed = j.consume_with("S", "OWED", o)?
+  time.sleep(300)
+  owed.stop()
+  let beat = j.consume_with("S", "BEAT", o)?
+  assert_eq((beat.next() ?? nats.msg("", "nothing")).text(), "after a beat")
+  beat.stop()
+  let gone = j.consume_with("S", "GONE", o)?
+  assert_eq((gone.next() ?? nats.msg("", "nothing")).text(), "one")
+  assert_eq((gone.next() ?? nats.msg("", "ended")).text(), "ended")
+  assert_eq((gone.ended.receive_within(1_000) ?? ""), "nats: JetStream: the consumer was deleted")
+  match j.consume_with("S", "C", nats.ConsumeOptions(0, 0, 400, 100)) {
+    ok(_) -> return Failed("asked for no messages")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+}
+
+fn test_a_consumer_closed_with_its_connection() -> ! {
+  let l = listen(25908)
+  spawn serve(l, pulls)
+  let nc = client(25908, "reconnect=false")
+  let j = nats.jetstream(nc)
+  var o = nats.consume_options()
+  o.expires_ms = 400
+  o.heartbeat_ms = 100
+  let p = j.consume_with("S", "SILENT", o)?
+  nc.close()
+  assert_eq((p.next_within(2_000) ?? nats.msg("", "ended")).text(), "ended")
+  assert_eq((p.ended.receive_within(1_000) ?? "").contains("ended"), true)
+}
+
+// ================================================================ watching keys
+
+// A message of the bucket's stream, as a pull delivers it.
+fn kv_data(subject: String, stream_seq: Int, consumer_seq: Int, pending: Int, text: String) -> String {
+  "MSG {subject} SID $JS.ACK.KV_b.W.1.{stream_seq}.{consumer_seq}.1797765607294000000.{pending} {text.len()}\r\n{text}\r\n"
+}
+
+/*
+  A watch that goes wrong, then right: the first consumer sends a message
+  without JetStream metadata (skipped), then one that skips a sequence
+  (the watch starts over). The second consumer's details can't be read (it
+  starts over again); the third sends the value.
+*/
+fn odd_watch(round: Channel[Int]) -> fn(String, String, String) -> String {
+  fn(subject: String, reply: String, data: String) -> String {
+    let n = round.receive() ?? 0
+    var next = n
+    var out = ""
+    if subject.contains("CONSUMER.CREATE") {
+      next = n + 1
+      out = text_to(reply, consumer_json("W{next}", 1))
+    } else if subject.contains("CONSUMER.INFO") {
+      if n == 2 {
+        out = text_to(reply, "\{\"error\":\{\"code\":503,\"description\":\"busy\"}}")
+      } else {
+        out = text_to(reply, consumer_json("W{n}", 1))
+      }
+    } else if subject.contains("CONSUMER.DELETE") {
+      out = text_to(reply, "\{\"success\":true}")
+    } else if subject.contains("MSG.NEXT") {
+      if n == 1 {
+        out = "MSG $KV.b.k SID no-metadata 1\r\nx\r\n" + kv_data("$KV.b.k", 5, 2, 0, "skipped")
+      } else if n >= 3 {
+        out = kv_data("$KV.b.k", 6, 1, 0, "value")
+      }
+    }
+    round.send(next)
+    out
+  }
+}
+
+fn test_a_watch_that_starts_over() -> ! {
+  let l = listen(25910)
+  let round: Channel[Int] = channel(1)
+  round.send(0)
+  spawn serve(l, odd_watch(round))
+  let kv = nats.KeyValue(js_on(25910, ""), "b", "KV_b", "$KV.b.")
+  let w = kv.watch_all()?
+  let e = w.next_within(5_000) ?? nats.KvEntry("", "nothing", "".to_bytes(), 0, "", 0, "")
+  assert_eq(e.key, "k")
+  assert_eq(e.text(), "value")
+  assert_eq(e.revision, 6)
+  w.stop()
+  assert_eq((w.next() ?? nats.KvEntry("", "stopped", "".to_bytes(), 0, "", 0, "")).key, "stopped")
+}
+
+// The bucket goes while watched: the watch ends.
+fn bucket_goes(round: Channel[Int]) -> fn(String, String, String) -> String {
+  fn(subject: String, reply: String, data: String) -> String {
+    let n = round.receive() ?? 0
+    var next = n
+    var out = ""
+    if subject.contains("CONSUMER.CREATE") {
+      next = n + 1
+      if n == 0 {
+        out = text_to(reply, consumer_json("W1", 1))
+      } else if n == 1 {
+        // A server busy for a moment: the watch tries again.
+        out = text_to(reply, "\{\"error\":\{\"code\":503,\"description\":\"busy\"}}")
+      } else {
+        out = text_to(reply, "\{\"error\":\{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}")
+      }
+    } else if subject.contains("CONSUMER.INFO") {
+      out = text_to(reply, consumer_json("W1", 1))
+    } else if subject.contains("CONSUMER.DELETE") {
+      out = text_to(reply, "\{\"success\":true}")
+    } else if subject.contains("MSG.NEXT") {
+      out = headers_to(reply, "409 Consumer Deleted", [], "")
+    }
+    round.send(next)
+    out
+  }
+}
+
+fn test_a_watch_ends_with_its_bucket() -> ! {
+  let l = listen(25911)
+  let round: Channel[Int] = channel(1)
+  round.send(0)
+  spawn serve(l, bucket_goes(round))
+  let kv = nats.KeyValue(js_on(25911, ""), "b", "KV_b", "$KV.b.")
+  let w = kv.watch_all()?
+  assert_eq((w.next_within(5_000) ?? nats.KvEntry("", "ended", "".to_bytes(), 0, "", 0, "")).key, "ended")
+}
+
+// A consumer that says it has messages, then has none.
+fn none_after_all(subject: String, reply: String, data: String) -> String {
+  if subject.contains("CONSUMER.CREATE") {
+    return text_to(reply, consumer_json("R", 3))
+  }
+  if subject.contains("CONSUMER.DELETE") {
+    return text_to(reply, "\{\"success\":true}")
+  }
+  if subject.contains("MSG.NEXT") {
+    return headers_to(reply, "404 No Messages", [], "")
+  }
+  ""
+}
+
+fn test_reading_what_isnt_there_after_all() -> ! {
+  let l = listen(25912)
+  spawn serve(l, none_after_all)
+  let kv = nats.KeyValue(js_on(25912, ""), "b", "KV_b", "$KV.b.")
+  assert_eq(kv.keys()?.len(), 0)
+}
+
+// ================================================================ no answer in time
+
+fn test_requests_that_get_no_answer() -> ! {
+  let l = listen(25913)
+  spawn serve(l, fn(subject: String, reply: String, data: String) => "")
+  let j = js_on(25913, "").with_timeout(200)
+  match j.account_info() {
+    ok(_) -> return Failed("an answer from a silent server")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  match j.direct_get("S", 1) {
+    ok(_) -> return Failed("a direct read from a silent server")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+}
+
+// ================================================================ newer servers' requests
+
+fn pauses(subject: String, reply: String, data: String) -> String {
+  if subject.contains("CONSUMER.PAUSE") {
+    let paused = data.contains("pause_until")
+    return text_to(reply, "\{\"paused\":{paused},\"pause_remaining\":5000000000}")
+  }
+  if subject.contains("CONSUMER.UNPIN") {
+    return text_to(reply, "\{}")
+  }
+  ""
+}
+
+fn test_pausing_resuming_and_unpinning() -> ! {
+  let l = listen(25914)
+  spawn serve(l, pauses)
+  let j = js_on(25914, "")
+  assert_eq(j.pause_consumer("S", "C", "2027-01-01T00:00:00Z")?, true)
+  assert_eq(j.resume_consumer("S", "C")?, true)
+  j.unpin_consumer("S", "C", "jobs")?
+}
+
+// ================================================================ ordered and push consumers
+
+// Every pull skips a message: an ordered consumer allowed no resets gives up.
+fn always_a_gap(subject: String, reply: String, data: String) -> String {
+  if subject.contains("CONSUMER.CREATE") or subject.contains("CONSUMER.INFO") {
+    return text_to(reply, consumer_json("O", 1))
+  }
+  if subject.contains("CONSUMER.DELETE") {
+    return text_to(reply, "\{\"success\":true}")
+  }
+  if subject.contains("MSG.NEXT") {
+    return data_to(reply, 5, 2, 0, "after a gap")
+  }
+  ""
+}
+
+fn test_an_ordered_consumer_that_keeps_losing_messages() -> ! {
+  let l = listen(25915)
+  spawn serve(l, always_a_gap)
+  var o = nats.ordered()
+  o.max_resets = 0
+  let c = js_on(25915, "").ordered_consumer("S", o)?
+  assert_eq(c.ended.receive_within(5_000) ?? "", "nats: the ordered consumer was reset more than 0 times")
+}
+
+/*
+  A push consumer whose server, once the client subscribes, sends a
+  heartbeat saying its flow control stalled: the client answers on the
+  subject given.
+*/
+fn stalled_server(l: net.Listener, answered: Channel[String]) {
+  let w = greet(l, ",\"jetstream\":true")
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    let parts = line.split(" ")
+    if line == "PING" {
+      w.send("PONG\r\n")
+    } else if parts[0] == "SUB" and parts[1] == "deliver.here" {
+      w.send(headers_to("deliver.here", "100 Idle Heartbeat", ["Nats-Consumer-Stalled: $JS.FC.S.resume"], "").replace("SID", parts[parts.len() - 1]))
+    } else if parts[0] == "PUB" and parts.len() >= 4 {
+      let _data = w.data()
+      w.send(text_to(parts[2], "\{\"stream_name\":\"S\",\"name\":\"P\",\"config\":\{\"durable_name\":\"P\",\"deliver_subject\":\"deliver.here\"}}").replace("SID", sid_of(parts[2])))
+    } else if parts[0] == "PUB" {
+      let _data = w.data()
+      answered.send(parts[1])
+    }
+  }
+}
+
+// The reply subjects here all go to the client's one inbox subscription.
+fn sid_of(reply: String) -> String {
+  "1"
+}
+
+fn test_a_stalled_push_consumer_is_told_to_go_on() -> ! {
+  let l = listen(25916)
+  let answered: Channel[String] = channel(1)
+  spawn stalled_server(l, answered)
+  let p = js_on(25916, "").push_consume("S", "P")?
+  assert_eq(answered.receive_within(5_000) ?? "", "$JS.FC.S.resume")
+  p.stop()
+}

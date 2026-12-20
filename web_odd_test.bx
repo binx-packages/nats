@@ -1,0 +1,234 @@
+/*
+  WebSocket as a real server rarely speaks it: pretend servers, written
+  here, split frames across reads, ping, mask their frames, close, or
+  answer the handshake wrongly. No Docker needed. Ports 26000 to 26099.
+*/
+
+import base64
+import crypto
+import nats
+import net
+import time
+
+// ================================================================ a pretend WebSocket server
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+// Reads the client's HTTP request; its Sec-WebSocket-Key.
+fn request_key(c: net.Conn) -> String {
+  var buf = ""
+  while not buf.contains("\r\n\r\n") {
+    match c.read_bytes() {
+      some(b) -> buf = buf + (b.to_string() ?? "")
+      none -> return ""
+    }
+  }
+  for line in buf.split("\r\n") {
+    if line.starts_with("Sec-WebSocket-Key: ") {
+      return line.slice(19, line.len())
+    }
+  }
+  ""
+}
+
+fn accept_of(key: String) -> String {
+  base64.encode(crypto.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes()))
+}
+
+fn upgraded(c: net.Conn, accept: String) {
+  let _ = c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
+}
+
+// A frame from the server: final, not masked.
+fn sframe(opcode: Int, text: String) -> Bytes {
+  let n = text.len()
+  var head: List[Int] = [128 | opcode]
+  if n < 126 {
+    head.push(n)
+  } else {
+    head.push(126)
+    head.push(n >> 8)
+    head.push(n & 255)
+  }
+  (Bytes.from_list(head) ?? "".to_bytes()) + text.to_bytes()
+}
+
+fn info() -> String {
+  "INFO \{\"server_id\":\"FAKE\",\"version\":\"2.12.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true}\r\n"
+}
+
+// Sends `b` in pieces cut at `cuts`, a moment apart: each piece is a read.
+fn in_pieces(c: net.Conn, b: Bytes, cuts: List[Int]) {
+  var from = 0
+  for at in cuts {
+    let _ = c.write_bytes(b.slice(from, at))
+    time.sleep(30)
+    from = at
+  }
+  let _ = c.write_bytes(b.slice(from, b.len()))
+}
+
+/*
+  The client's frames, unmasked, as (opcode, payload) pairs: "10:hi" for
+  a pong carrying "hi". Reads until a frame's payload contains `until`.
+*/
+fn client_frames(c: net.Conn, until: String) -> List[String] {
+  var buf = "".to_bytes()
+  var out: List[String] = []
+  while true {
+    if buf.len() >= 6 {
+      let op = buf.byte(0) & 15
+      var len = buf.byte(1) & 127
+      var at = 2
+      if len == 126 {
+        len = buf.byte(2) << 8 | buf.byte(3)
+        at = 4
+      }
+      if buf.len() >= at + 4 + len {
+        let key = buf.slice(at, at + 4)
+        var plain: List[Int] = []
+        for i in 0..len {
+          plain.push(buf.byte(at + 4 + i) ^ key.byte(i % 4))
+        }
+        let text = String.from_bytes(plain) ?? "?"
+        out.push("{op}:{text}")
+        buf = buf.slice(at + 4 + len, buf.len())
+        if text.contains(until) {
+          return out
+        }
+        continue
+      }
+    }
+    match c.read_bytes() {
+      some(b) -> buf = buf + b
+      none -> return out
+    }
+  }
+}
+
+fn connect_to(port: Int, settings: String) -> nats.Conn! {
+  nats.connect("ws://127.0.0.1:{port}?reconnect=false&connect_timeout=500&{settings}")
+}
+
+// ================================================================ frames, as they come
+
+/*
+  INFO split at every place a frame can be cut, then the server's pings,
+  pongs, an empty frame, a text frame and a masked one: the client reads
+  through all of them, and answers the ping with its next write.
+*/
+fn odd_frames(l: net.Listener, seen: Channel[List[String]]) {
+  let c = l.accept() ?? panic("no client")
+  upgraded(c, accept_of(request_key(c)))
+  // INFO in a frame with a 16-bit length: cut after 1 byte (no length
+  // yet), 3 (half of it), and in the middle of its data.
+  var hello = info()
+  while hello.len() < 130 {
+    hello = hello.replace("\"proto\"", " \"proto\"")
+  }
+  in_pieces(c, sframe(1, hello), [1, 3, 40])
+  let connect = client_frames(c, "PING")
+  // Answered: a PONG in a frame with a 64-bit length, cut inside it.
+  let pong = Bytes.from_list([130, 127, 0, 0, 0, 0, 0, 0, 0, 6]) ?? panic("bytes")
+  in_pieces(c, pong + "PONG\r\n".to_bytes(), [5])
+  // A ping, a pong, an empty frame.
+  let _ = c.write_bytes(sframe(9, "are you there") + sframe(10, "") + sframe(2, ""))
+  // A masked frame (servers don't, but may): cut inside its key.
+  // "+OK\r\n", which NATS ignores.
+  let masked = Bytes.from_list([130, 128 | 5, 1, 2, 3, 4, 0x2B ^ 1, 0x4F ^ 2, 0x4B ^ 3, 0x0D ^ 4, 0x0A ^ 1]) ?? panic("bytes")
+  in_pieces(c, masked, [4])
+  let flush = client_frames(c, "PING")
+  let _ = c.write_bytes(sframe(2, "PONG\r\n"))
+  var all = connect
+  for f in flush {
+    all.push(f)
+  }
+  seen.send(all)
+  // Then it closes.
+  time.sleep(200)
+  let _ = c.write_bytes(sframe(8, ""))
+  time.sleep(500)
+  c.close()
+}
+
+fn test_frames_cut_pinged_masked_and_closed() -> ! {
+  let l = listen(26000)
+  let seen: Channel[List[String]] = channel(1)
+  spawn odd_frames(l, seen)
+  let nc = connect_to(26000, "")?
+  // Once the ping came, the next write answers it.
+  time.sleep(300)
+  nc.flush()?
+  let frames = seen.receive_within(5_000) ?? []
+  var pong = false
+  for f in frames {
+    if f == "10:are you there" {
+      pong = true
+    }
+  }
+  assert_eq(pong, true)
+  assert_eq(frames[0].starts_with("2:CONNECT "), true)
+  // The close frame ends the connection.
+  var tries = 0
+  while not nc.is_closed() and tries < 50 {
+    time.sleep(50)
+    tries += 1
+  }
+  assert_eq(nc.is_closed(), true)
+}
+
+// ================================================================ handshakes gone wrong
+
+fn wrong_accept(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let _ = request_key(c)
+  upgraded(c, "not-the-right-answer")
+  time.sleep(1_000)
+  c.close()
+}
+
+fn test_a_wrong_handshake_answer() {
+  let l = listen(26001)
+  spawn wrong_accept(l)
+  match connect_to(26001, "") {
+    ok(_) -> panic("accepted a wrong answer")
+    err(e) -> assert_eq(e.message, "nats: the server's WebSocket answer has the wrong Sec-WebSocket-Accept")
+  }
+}
+
+// Accepts, then does `what`: "silent" (says nothing), "hangup" (closes
+// before answering), "no info" (upgrades, then says nothing), "gone"
+// (upgrades, then closes).
+fn misbehave(l: net.Listener, what: String) {
+  let c = l.accept() ?? panic("no client")
+  let key = request_key(c)
+  if what == "no info" or what == "gone" {
+    upgraded(c, accept_of(key))
+  }
+  if what == "silent" or what == "no info" {
+    time.sleep(1_500)
+  }
+  c.close()
+}
+
+fn test_handshakes_that_go_nowhere() {
+  let cases = [
+    "silent=nats: the server didn't answer in time while connecting",
+    "hangup=nats: the server closed the connection while connecting",
+    "no info=nats: the server didn't answer in time while connecting",
+    "gone=nats: the server closed the connection while connecting",
+  ]
+  var port = 26002
+  for c in cases {
+    let what = c.split("=")[0]
+    let l = listen(port)
+    spawn misbehave(l, what)
+    match connect_to(port, "") {
+      ok(_) -> panic("connected to a server that {what}")
+      err(e) -> assert_eq(e.message, c.slice(what.len() + 1, c.len()))
+    }
+    port += 1
+  }
+}

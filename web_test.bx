@@ -1,0 +1,112 @@
+/*
+  NATS over WebSocket, against real servers (ws:// on 54280, wss:// on
+  54243): the same client, its bytes in WebSocket frames. Run with
+  ./test.sh.
+*/
+
+import nats
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+// ================================================================ plain WebSocket
+
+fn test_publish_subscribe_and_request_over_websocket() -> ! {
+  let nc = nats.connect("ws://localhost:54280")?
+  let sub = nc.subscribe("web.orders.>")?
+  nc.publish("web.orders.montreal", "a poutine")?
+  let m = sub.next_within(2_000)? ?? nats.msg("", "nothing")
+  assert_eq(m.subject, "web.orders.montreal")
+  assert_eq(m.text(), "a poutine")
+
+  // Big enough for 16-bit and 64-bit frame lengths.
+  for size in [200, 70_000] {
+    var big = "x"
+    while big.len() < size {
+      big = big + big
+    }
+    nc.publish("web.orders.big", big)?
+    assert_eq((sub.next_within(2_000)? ?? nats.msg("", "")).text().len(), big.len())
+  }
+
+  // A request answered by a client on the usual port.
+  let other = nats.connect("nats://localhost:54222")?
+  let answers = other.subscribe("web.tax")?
+  nc.flush()?
+  other.flush()?
+  let reply = request_within_after(nc, answers)?
+  assert_eq(reply, "QC")
+  nc.close()
+  other.close()
+}
+
+// Asks on web.tax while `answers` answers it.
+fn request_within_after(nc: nats.Conn, answers: nats.Sub) -> String! {
+  spawn answer_once(answers)
+  nc.request("web.tax", "montreal", 2_000)?.text()
+}
+
+fn answer_once(answers: nats.Sub) {
+  match answers.next_within(2_000) {
+    ok(found) -> match found {
+      some(m) -> m.respond("QC") catch e {}
+      none -> {}
+    }
+    err(_) -> {}
+  }
+}
+
+fn test_a_path_and_logging_in_over_websocket() -> ! {
+  let nc = nats.connect("ws://binx:binx-secret@localhost:54280/?name=web")?
+  assert_eq(nc.connected_url(), "ws://localhost:54280")
+  nc.flush()?
+  nc.close()
+  match nats.connect("ws://ana:wrong@localhost:54280") {
+    ok(_) -> return Failed("logged in with a wrong password")
+    err(e) -> assert_eq(e.message.contains("uthorization") or e.message.contains("uthentication"), true)
+  }
+}
+
+// ================================================================ secure WebSocket
+
+fn test_wss_checks_the_certificate() -> ! {
+  let nc = nats.connect("wss://localhost:54243?cacertfile=testdata/ca.pem")?
+  let sub = nc.subscribe("web.secure")?
+  nc.publish("web.secure", "over TLS")?
+  assert_eq((sub.next_within(2_000)? ?? nats.msg("", "")).text(), "over TLS")
+  nc.close()
+  // Without the authority: refused.
+  match nats.connect("wss://localhost:54243?max_reconnects=0") {
+    ok(_) -> return Failed("trusted an unknown certificate")
+    err(e) -> assert_eq(e.message.contains("TLS"), true)
+  }
+}
+
+// ================================================================ addresses
+
+fn test_websocket_addresses() {
+  for bad in ["ws://localhost:54280,nats://localhost:54222", "nats://localhost:54222,wss://localhost:54243"] {
+    match nats.connect(bad) {
+      ok(_) -> panic("mixed {bad}")
+      err(e) -> {
+        assert_eq(kind_of(e), "Invalid")
+        assert_eq(e.message, "nats: WebSocket addresses (ws://, wss://) and the others can't be mixed")
+      }
+    }
+  }
+  match nats.connect("http://localhost") {
+    ok(_) -> panic("http")
+    err(e) -> assert_eq(e.message, "nats: an address starts with nats://, tls://, ws:// or wss://, got http://localhost")
+  }
+  // Nothing at that path: the server's answer says so.
+  match nats.connect("ws://localhost:58222/varz?max_reconnects=0") {
+    ok(_) -> panic("a WebSocket on the monitoring port")
+    err(e) -> assert_eq(e.message.starts_with("nats: no WebSocket at /varz: the server answered HTTP/1.1"), true)
+  }
+}

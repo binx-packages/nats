@@ -1,0 +1,744 @@
+// The client against real NATS servers. Run with ./test.sh, which starts
+// them in Docker (see its comment for who listens where).
+
+import nats
+import time
+
+// ================================================================ helpers
+
+fn main_server() -> nats.Conn {
+  nats.connect("nats://127.0.0.1:54222?name=binx-tests") ?? panic("can't connect to the test server: run ./test.sh")
+}
+
+// A subject no other test uses, so tests can run at the same time.
+fn fresh(name: String) -> String {
+  "tests.{name}.{time.now_ms()}"
+}
+
+fn next_text(sub: nats.Sub) -> String {
+  match sub.next_within(5_000) {
+    ok(got) -> {
+      match got {
+        some(m) -> m.text()
+        none -> "nothing came"
+      }
+    }
+    err(e) -> e.message
+  }
+}
+
+fn nothing_within(sub: nats.Sub, ms: Int) -> Bool {
+  match sub.next_within(ms) {
+    ok(got) -> {
+      match got {
+        some(_) -> false
+        none -> true
+      }
+    }
+    err(_) -> true
+  }
+}
+
+// `n` copies of `c` (doubling, then cut).
+fn filled(c: String, n: Int) -> String {
+  var s = c
+  while s.len() < n {
+    s = s + s
+  }
+  s.slice(0, n)
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+// ================================================================ publishing and subscribing
+
+fn test_a_message_published_comes_to_a_subscriber() -> ! {
+  let nc = main_server()
+  let subject = fresh("plain")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, "a new order from Montreal")?
+  assert_eq(next_text(sub), "a new order from Montreal")
+  nc.close()
+}
+
+fn test_bytes_come_back_as_sent() -> ! {
+  let nc = main_server()
+  let subject = fresh("bytes")
+  let sub = nc.subscribe(subject)?
+  let data = Bytes.from_list([0, 13, 10, 255, 32, 80, 85, 66]) ?? "".to_bytes()
+  nc.publish_bytes(subject, data)?
+  match sub.next_within(5_000) ?? none {
+    some(m) -> assert_eq(m.data.hex(), data.hex())
+    none -> panic("nothing came")
+  }
+  nc.close()
+}
+
+fn test_an_empty_message() -> ! {
+  let nc = main_server()
+  let subject = fresh("empty")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, "")?
+  match sub.next_within(5_000) ?? none {
+    some(m) -> assert_eq(m.data.len(), 0)
+    none -> panic("nothing came")
+  }
+  nc.close()
+}
+
+fn test_wildcards() -> ! {
+  let nc = main_server()
+  let base = fresh("wild")
+  let one = nc.subscribe("{base}.*.created")?
+  let rest = nc.subscribe("{base}.>")?
+  nc.publish("{base}.orders.created", "1")?
+  nc.publish("{base}.orders.paid.today", "2")?
+  match one.next_within(5_000) ?? none {
+    some(m) -> assert_eq(m.subject, "{base}.orders.created")
+    none -> panic("nothing came")
+  }
+  assert_eq(nothing_within(one, 200), true)
+  assert_eq(next_text(rest), "1")
+  assert_eq(next_text(rest), "2")
+  nc.close()
+}
+
+fn test_a_queue_group_shares_the_messages() -> ! {
+  let nc = main_server()
+  let subject = fresh("queue")
+  let a = nc.queue_subscribe(subject, "workers")?
+  let b = nc.queue_subscribe(subject, "workers")?
+  nc.flush()?
+  for i in 0..20 {
+    nc.publish(subject, "job {i}")?
+  }
+  nc.flush()?
+  var got = 0
+  for sub in [a, b] {
+    while not nothing_within(sub, 300) {
+      got += 1
+    }
+  }
+  // Each job once, to one of the two.
+  assert_eq(got, 20)
+  nc.close()
+}
+
+fn test_headers_and_a_reply_subject() -> ! {
+  let nc = main_server()
+  let subject = fresh("headers")
+  let sub = nc.subscribe(subject)?
+  let m = nats.msg(subject, "body")
+    .header("Nats-Msg-Id", "order-7")
+    .header("City", "Montreal")
+    .header("City", "Laval")
+    .set_header("Region", "Quebec")
+    .reply_to("answers.here")
+  nc.publish_msg(m)?
+  match sub.next_within(5_000) ?? none {
+    some(got) -> {
+      assert_eq(got.text(), "body")
+      assert_eq(got.reply, "answers.here")
+      assert_eq(got.header_value("Nats-Msg-Id") ?? "", "order-7")
+      assert_eq((got.headers["City"] ?? []).join(","), "Montreal,Laval")
+      assert_eq(got.header_value("Region") ?? "", "Quebec")
+      assert_eq(got.header_value("Missing") ?? "none", "none")
+      assert_eq(got.status, 0)
+    }
+    none -> panic("nothing came")
+  }
+  nc.close()
+}
+
+fn test_no_echo_skips_what_the_connection_publishes() -> ! {
+  let nc = nats.connect("nats://127.0.0.1:54222?no_echo=true")?
+  let other = main_server()
+  let subject = fresh("echo")
+  let sub = nc.subscribe(subject)?
+  nc.flush()?
+  nc.publish(subject, "mine")?
+  other.publish(subject, "theirs")?
+  assert_eq(next_text(sub), "theirs")
+  nc.close()
+  other.close()
+}
+
+// ================================================================ requests
+
+fn answer_all(sub: nats.Sub) {
+  for m in sub.messages {
+    if m.text() == "headers" {
+      let _ = m.respond_msg(nats.msg("", "with headers").header("Answered-By", "worker"))
+    } else {
+      let _ = m.respond("hello, {m.text()}")
+    }
+  }
+}
+
+fn test_a_request_gets_its_answer() -> ! {
+  let nc = main_server()
+  let subject = fresh("greet")
+  let svc = nc.queue_subscribe(subject, "greeters")?
+  spawn answer_all(svc)
+  nc.flush()?
+  let r = nc.request(subject, "Quebec", 5_000)?
+  assert_eq(r.text(), "hello, Quebec")
+  let rb = nc.request_bytes(subject, "Gatineau".to_bytes(), 5_000)?
+  assert_eq(rb.text(), "hello, Gatineau")
+  let rh = nc.request_msg(nats.msg(subject, "headers"), 5_000)?
+  assert_eq(rh.text(), "with headers")
+  assert_eq(rh.header_value("Answered-By") ?? "", "worker")
+
+  // Many at once, each to its own answer.
+  let done: Channel[String] = channel()
+  for i in 0..10 {
+    spawn ask(nc, subject, "{i}", done)
+  }
+  var answers = 0
+  for i in 0..10 {
+    let a = done.receive_within(5_000) ?? "late"
+    if a.starts_with("hello, ") {
+      answers += 1
+    }
+  }
+  assert_eq(answers, 10)
+  nc.close()
+}
+
+fn ask(nc: nats.Conn, subject: String, text: String, done: Channel[String]) {
+  match nc.request(subject, text, 5_000) {
+    ok(m) -> done.send(m.text())
+    err(e) -> done.send(e.message)
+  }
+}
+
+fn test_no_one_listening_fails_at_once() -> ! {
+  let nc = main_server()
+  let started = time.now_ms()
+  match nc.request(fresh("nobody"), "x", 10_000) {
+    ok(_) -> panic("answered?")
+    err(e) -> {
+      assert_eq(kind_of(e), "Unavailable")
+      assert_eq(e.fields["no_responders"] ?? "", "yes")
+    }
+  }
+  assert_eq(time.now_ms() - started < 5_000, true)
+  nc.close()
+}
+
+fn silent(sub: nats.Sub) {
+  for m in sub.messages {}
+}
+
+fn test_a_request_without_an_answer_in_time() -> ! {
+  let nc = main_server()
+  let subject = fresh("silent")
+  let sub = nc.subscribe(subject)?
+  spawn silent(sub)
+  nc.flush()?
+  match nc.request(subject, "x", 300) {
+    ok(_) -> panic("answered?")
+    err(e) -> {
+      assert_eq(kind_of(e), "Unavailable")
+      assert_eq(e.fields["timeout"] ?? "", "yes")
+    }
+  }
+  nc.close()
+}
+
+fn test_a_message_that_isnt_a_request_cant_be_answered() -> ! {
+  let nc = main_server()
+  let subject = fresh("noreply")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, "x")?
+  match sub.next_within(5_000) ?? none {
+    some(m) -> {
+      match m.respond("answer") {
+        ok -> panic("answered a message without a reply subject")
+        err(e) -> assert_eq(e.message, "nats: this message has no reply subject: it wasn't a request")
+      }
+      match m.respond_msg(nats.msg("", "answer")) {
+        ok -> panic("answered a message without a reply subject")
+        err(e) -> assert_eq(kind_of(e), "Invalid")
+      }
+    }
+    none -> panic("nothing came")
+  }
+  // A message made here has no connection to answer with.
+  let made = nats.msg("x", "y").reply_to("somewhere")
+  match made.respond("z") {
+    ok -> panic("answered without a connection")
+    err(e) -> assert_eq(e.message, "nats: only a received message can be answered")
+  }
+  match made.respond_msg(nats.msg("", "z")) {
+    ok -> panic("answered without a connection")
+    err(e) -> assert_eq(e.message, "nats: only a received message can be answered")
+  }
+  nc.close()
+}
+
+fn test_inboxes_are_unique() -> ! {
+  let nc = main_server()
+  let a = nc.new_inbox()
+  let b = nc.new_inbox()
+  assert_eq(a.starts_with("_INBOX."), true)
+  assert_eq(a.len(), 7 + 22)
+  assert_eq(a == b, false)
+  nc.close()
+  let custom = nats.connect("nats://127.0.0.1:54222?inbox_prefix=_MY.montreal")?
+  assert_eq(custom.new_inbox().starts_with("_MY.montreal."), true)
+  // Requests use it too.
+  let subject = fresh("prefix")
+  let svc = custom.subscribe(subject)?
+  spawn answer_all(svc)
+  custom.flush()?
+  assert_eq((custom.request(subject, "prefix", 5_000)?).text(), "hello, prefix")
+  custom.close()
+}
+
+// ================================================================ ending subscriptions
+
+fn test_unsubscribe_ends_the_messages() -> ! {
+  let nc = main_server()
+  let subject = fresh("unsub")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, "before")?
+  assert_eq(next_text(sub), "before")
+  sub.unsubscribe()?
+  nc.publish(subject, "after")?
+  nc.flush()?
+  assert_eq((sub.next() ?? nats.msg("none", "ended")).text(), "ended")
+  match sub.next_within(100) {
+    ok(_) -> panic("still open")
+    err(e) -> assert_eq(e.message, "nats: the subscription has ended: unsubscribed")
+  }
+  // Twice: it has ended.
+  match sub.unsubscribe() {
+    ok -> panic("unsubscribed twice")
+    err(e) -> assert_eq(e.message, "nats: the subscription has ended")
+  }
+  nc.close()
+}
+
+fn test_auto_unsubscribe_after_n_messages() -> ! {
+  let nc = main_server()
+  let subject = fresh("auto")
+  let sub = nc.subscribe(subject)?
+  sub.auto_unsubscribe(3)?
+  for i in 0..5 {
+    nc.publish(subject, "{i}")?
+  }
+  var got: List[String] = []
+  for m in sub.messages {
+    got.push(m.text())
+  }
+  assert_eq(got.join(","), "0,1,2")
+  match sub.auto_unsubscribe(0) {
+    ok -> panic("zero accepted")
+    err(e) -> assert_eq(e.message, "nats: auto_unsubscribe takes at least 1 message, got 0")
+  }
+  nc.close()
+}
+
+fn test_auto_unsubscribe_when_enough_came_already() -> ! {
+  let nc = main_server()
+  let subject = fresh("auto-late")
+  let sub = nc.subscribe(subject)?
+  for i in 0..3 {
+    nc.publish(subject, "{i}")?
+  }
+  nc.flush()?
+  // Three came already, more than 2: it ends at once, and the three
+  // received stay readable.
+  time.sleep(100)
+  sub.auto_unsubscribe(2)?
+  nc.publish(subject, "after")?
+  var got = 0
+  for m in sub.messages {
+    got += 1
+  }
+  assert_eq(got, 3)
+  nc.close()
+}
+
+fn test_draining_a_subscription_loses_nothing() -> ! {
+  let nc = main_server()
+  let subject = fresh("drain-sub")
+  let sub = nc.subscribe(subject)?
+  for i in 0..100 {
+    nc.publish(subject, "{i}")?
+  }
+  let reader: Channel[Int] = channel()
+  spawn count_all(sub, reader)
+  sub.drain()?
+  assert_eq(reader.receive_within(5_000) ?? -1, 100)
+  match sub.drain() {
+    ok -> panic("drained twice")
+    err(e) -> assert_eq(e.message, "nats: the subscription has ended")
+  }
+  nc.close()
+}
+
+fn count_all(sub: nats.Sub, out: Channel[Int]) {
+  var n = 0
+  for m in sub.messages {
+    n += 1
+  }
+  out.send(n)
+}
+
+fn test_draining_the_connection_loses_nothing() -> ! {
+  let nc = main_server()
+  let subject = fresh("drain-conn")
+  let sub = nc.subscribe(subject)?
+  let reader: Channel[Int] = channel()
+  spawn count_all(sub, reader)
+  for i in 0..200 {
+    nc.publish(subject, "{i}")?
+  }
+  nc.drain()?
+  assert_eq(reader.receive_within(5_000) ?? -1, 200)
+  assert_eq(nc.status(), "closed")
+  assert_eq(nc.is_closed(), true)
+  // After it: refused.
+  match nc.publish(subject, "late") {
+    ok -> panic("published on a closed connection")
+    err(e) -> {
+      assert_eq(kind_of(e), "Unavailable")
+      assert_eq(e.fields["closed"] ?? "", "yes")
+    }
+  }
+  match nc.subscribe(subject) {
+    ok(_) -> panic("subscribed on a closed connection")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  match nc.flush() {
+    ok -> panic("flushed a closed connection")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  match nc.request(subject, "x", 1_000) {
+    ok(_) -> panic("asked on a closed connection")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+  // Draining or closing again does nothing.
+  nc.drain()?
+  nc.close()
+}
+
+fn slow_reader(sub: nats.Sub, out: Channel[Int]) {
+  var n = 0
+  for m in sub.messages {
+    time.sleep(20)
+    n += 1
+  }
+  out.send(n)
+}
+
+fn test_new_subscriptions_are_refused_while_draining() -> ! {
+  let nc = main_server()
+  let subject = fresh("drain-refuse")
+  let sub = nc.subscribe(subject)?
+  let reader: Channel[Int] = channel()
+  spawn slow_reader(sub, reader)
+  for i in 0..20 {
+    nc.publish(subject, "{i}")?
+  }
+  nc.flush()?
+  spawn drain_it(nc)
+  time.sleep(50)
+  assert_eq(nc.status(), "draining")
+  match nc.subscribe(fresh("late")) {
+    ok(_) -> panic("subscribed while draining")
+    err(e) -> assert_eq(e.fields["draining"] ?? "", "yes")
+  }
+  assert_eq(reader.receive_within(5_000) ?? -1, 20)
+}
+
+fn drain_it(nc: nats.Conn) {
+  let _ = nc.drain()
+}
+
+// ================================================================ limits
+
+fn test_a_message_bigger_than_the_server_takes() -> ! {
+  let nc = main_server()
+  assert_eq(nc.max_payload(), 1_048_576)
+  let big = filled("x", 1_048_577)
+  match nc.publish(fresh("big"), big) {
+    ok -> panic("a message too big was sent")
+    err(e) -> {
+      assert_eq(kind_of(e), "Invalid")
+      assert_eq(e.fields["max_payload"] ?? "", "1048576")
+    }
+  }
+  // With headers, they count too.
+  let m = nats.msg(fresh("big"), filled("x", 1_048_570)).header("A", "1234567890")
+  match nc.publish_msg(m) {
+    ok -> panic("a message too big was sent")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  // Exactly the limit goes.
+  let subject = fresh("limit")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, filled("y", 1_048_576))?
+  match sub.next_within(5_000) ?? none {
+    some(got) -> assert_eq(got.data.len(), 1_048_576)
+    none -> panic("nothing came")
+  }
+  nc.close()
+}
+
+fn test_a_slow_subscription_drops_past_its_limits() -> ! {
+  let nc = main_server()
+  let events = nc.events()
+  let subject = fresh("slow")
+  let sub = nc.subscribe(subject)?
+  sub.set_pending_limits(5, 1_000_000)?
+  for i in 0..50 {
+    nc.publish(subject, "{i}")?
+  }
+  nc.flush()?
+  time.sleep(100)
+  let p = sub.pending()
+  assert_eq(p.msgs <= 5, true)
+  assert_eq(p.dropped >= 44, true)
+  var slow = ""
+  while slow == "" {
+    match events.receive_within(5_000) {
+      some(e) -> {
+        match e {
+          SlowConsumer(s) -> slow = s
+          _ -> {}
+        }
+      }
+      none -> slow = "no event"
+    }
+  }
+  assert_eq(slow, subject)
+  // Read: room again.
+  var read = 0
+  while not nothing_within(sub, 200) {
+    read += 1
+  }
+  assert_eq(read >= 5, true)
+  assert_eq(sub.pending().msgs, 0)
+  assert_eq(sub.pending().bytes, 0)
+
+  // By bytes too.
+  sub.set_pending_limits(1_000, 10)?
+  nc.publish(subject, "0123456789")?
+  nc.publish(subject, "more")?
+  nc.flush()?
+  time.sleep(100)
+  assert_eq(sub.pending().dropped >= 45, true)
+
+  match sub.set_pending_limits(0, 10) {
+    ok -> panic("zero accepted")
+    err(e) -> assert_eq(e.message, "nats: pending limits are at least 1, got 0 messages and 10 bytes")
+  }
+  sub.unsubscribe()?
+  match sub.set_pending_limits(10, 10) {
+    ok -> panic("limits on an ended subscription")
+    err(e) -> assert_eq(e.message, "nats: the subscription has ended")
+  }
+  let ended = sub.pending()
+  assert_eq(ended.msgs + ended.bytes + ended.dropped, 0)
+  nc.close()
+}
+
+// ================================================================ the connection
+
+fn test_what_the_connection_says_about_itself() -> ! {
+  let nc = main_server()
+  assert_eq(nc.is_connected(), true)
+  assert_eq(nc.status(), "connected")
+  assert_eq(nc.connected_url(), "nats://127.0.0.1:54222")
+  assert_eq(nc.servers().len() >= 1, true)
+  assert_eq(nc.info().server_id.len() > 0, true)
+  assert_eq(nc.info().version.len() > 0, true)
+  assert_eq(nc.info().headers ?? false, true)
+  assert_eq((nc.rtt() ?? -1) >= 0, true)
+  let subject = fresh("stats")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, "12345")?
+  assert_eq(next_text(sub), "12345")
+  let s = nc.stats()
+  assert_eq(s.out_msgs, 1)
+  assert_eq(s.out_bytes, 5)
+  assert_eq(s.in_msgs, 1)
+  assert_eq(s.in_bytes, 5)
+  assert_eq(s.reconnects, 0)
+  nc.close()
+  assert_eq(nc.connected_url(), "")
+  assert_eq(nc.is_connected(), false)
+}
+
+fn test_events_after_closing() -> ! {
+  let nc = main_server()
+  let events = nc.events()
+  nc.close()
+  var why = ""
+  for e in events {
+    match e {
+      Closed(w) -> why = w
+      _ -> {}
+    }
+  }
+  assert_eq(why, "closed")
+  // Asked after it closed: told at once.
+  let late = nc.events()
+  var again = ""
+  for e in late {
+    match e {
+      Closed(w) -> again = w
+      _ -> {}
+    }
+  }
+  assert_eq(again, "closed")
+}
+
+fn test_a_time_limit_for_each_call() -> ! {
+  let nc = main_server().with_timeout(5_000)
+  nc.flush()?
+  // No limit: as long as it takes.
+  let patient = nc.with_timeout(0)
+  patient.flush()?
+  nc.close()
+}
+
+fn test_verbose_and_pedantic() -> ! {
+  let nc = nats.connect("nats://127.0.0.1:54222?verbose=true&pedantic=true")?
+  let subject = fresh("verbose")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, "acknowledged")?
+  assert_eq(next_text(sub), "acknowledged")
+  nc.close()
+}
+
+// ================================================================ logging in
+
+fn test_a_user_and_password() -> ! {
+  let nc = nats.connect("nats://ana:s3cr%25t%40pass@127.0.0.1:54222")?
+  let sub = nc.subscribe("allowed.orders")?
+  nc.publish("allowed.orders", "ok")?
+  assert_eq(next_text(sub), "ok")
+  nc.close()
+}
+
+fn test_a_wrong_password_is_unauthorized() -> ! {
+  match nats.connect("nats://ana:wrong@127.0.0.1:54222") {
+    ok(_) -> panic("logged in with a wrong password")
+    err(e) -> {
+      assert_eq(kind_of(e), "Unauthorized")
+      // The password never shows.
+      assert_eq(e.message.contains("wrong"), false)
+    }
+  }
+}
+
+fn test_what_a_user_may_not_do_is_reported() -> ! {
+  let nc = nats.connect("nats://ana:s3cr%25t%40pass@127.0.0.1:54222")?
+  let events = nc.events()
+  nc.publish("forbidden.orders", "no")?
+  var said = ""
+  while said == "" {
+    match events.receive_within(5_000) {
+      some(e) -> {
+        match e {
+          ServerError(text) -> said = text
+          _ -> {}
+        }
+      }
+      none -> said = "no event"
+    }
+  }
+  assert_eq(said.starts_with("Permissions Violation for Publish to \"forbidden.orders\""), true)
+  // The connection stays.
+  nc.flush()?
+  assert_eq(nc.is_connected(), true)
+  nc.close()
+}
+
+fn test_a_token() -> ! {
+  let nc = nats.connect("nats://montreal-token@127.0.0.1:54225")?
+  nc.flush()?
+  nc.close()
+  let set = nats.connect("nats://127.0.0.1:54225?token=montreal-token")?
+  set.close()
+  match nats.connect("nats://127.0.0.1:54225?token=quebec-token") {
+    ok(_) -> panic("a wrong token got in")
+    err(e) -> assert_eq(kind_of(e), "Unauthorized")
+  }
+}
+
+// ================================================================ TLS
+
+fn test_tls_after_info() -> ! {
+  let nc = nats.connect("tls://localhost:54226?cacertfile=testdata/ca.pem")?
+  let subject = fresh("tls")
+  let sub = nc.subscribe(subject)?
+  nc.publish(subject, "secure")?
+  assert_eq(next_text(sub), "secure")
+  assert_eq(nc.connected_url(), "tls://localhost:54226")
+  nc.close()
+}
+
+fn test_tls_first() -> ! {
+  let nc = nats.connect("nats://localhost:54226?cacertfile=testdata/ca.pem&tls_first=true")?
+  nc.flush()?
+  assert_eq(nc.connected_url(), "tls://localhost:54226")
+  nc.close()
+}
+
+fn test_a_server_that_requires_tls_gets_it() -> ! {
+  // nats:// to a server that requires TLS: upgraded, certificates checked.
+  let nc = nats.connect("nats://localhost:54226?cacertfile=testdata/ca.pem")?
+  nc.flush()?
+  nc.close()
+}
+
+fn test_an_unknown_certificate_authority_is_refused() -> ! {
+  match nats.connect("tls://localhost:54226?cacertfile=testdata/stranger-ca.pem") {
+    ok(_) -> panic("a server from an unknown authority was trusted")
+    err(e) -> assert_eq(e.message.starts_with("nats: TLS: "), true)
+  }
+}
+
+fn test_tls_to_a_server_without_it() -> ! {
+  match nats.connect("tls://127.0.0.1:54222") {
+    ok(_) -> panic("TLS to a plain server")
+    err(e) -> {
+      assert_eq(e.message, "nats: the server doesn't offer TLS")
+      assert_eq(kind_of(e), "Unavailable")
+    }
+  }
+}
+
+fn test_a_client_certificate() -> ! {
+  let nc = nats.connect("tls://localhost:54227?cacertfile=testdata/ca.pem&certfile=testdata/client.pem&keyfile=testdata/client.key")?
+  nc.flush()?
+  nc.close()
+  match nats.connect("tls://localhost:54227?cacertfile=testdata/ca.pem&connect_timeout=3000") {
+    ok(_) -> panic("got in without a certificate")
+    err(e) -> assert_eq(kind_of(e), "Unavailable")
+  }
+}
+
+fn test_a_client_certificate_needs_tls() -> ! {
+  match nats.connect("nats://127.0.0.1:54222?certfile=testdata/client.pem&keyfile=testdata/client.key") {
+    ok(_) -> panic("a certificate without TLS")
+    err(e) -> {
+      assert_eq(e.message, "nats: a client certificate needs TLS: use tls://")
+      assert_eq(kind_of(e), "Invalid")
+    }
+  }
+}

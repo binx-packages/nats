@@ -1,0 +1,6 @@
+{
+  "name": "nats_examples",
+  "dependencies": {
+    "nats": ".."
+  }
+}

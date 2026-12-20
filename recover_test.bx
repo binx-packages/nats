@@ -1,0 +1,168 @@
+// Losing the connection and getting it back, against real NATS servers.
+// The tests drop their own connections through the system account (a
+// KICK request), so they can run beside the others. Run with ./test.sh.
+
+import nats
+import time
+
+// ================================================================ helpers
+
+fn kick(port: Int, conn: nats.Conn) -> ! {
+  let sys = nats.connect("nats://sys:sys-secret@127.0.0.1:{port}")?
+  let cid = conn.info().client_id ?? -1
+  let r = sys.request("$SYS.REQ.SERVER.{conn.info().server_id}.KICK", "\{\"cid\":{cid}}", 5_000)?
+  sys.close()
+  if r.text().contains("\"error\"") {
+    return Failed("the kick failed: {r.text()}")
+  }
+}
+
+// The next event of a kind ("disconnected", "reconnected", "closed",
+// "lame duck"), with what it says.
+fn next_event(events: Channel[nats.Event], want: String) -> String {
+  while true {
+    match events.receive_within(10_000) {
+      some(e) -> {
+        let got = match e {
+          Disconnected(why) -> "disconnected: {why}"
+          Reconnected(url) -> "reconnected: {url}"
+          Closed(why) -> "closed: {why}"
+          LameDuck -> "lame duck: "
+          Discovered(urls) -> "discovered: {urls.join(",")}"
+          ServerError(text) -> "server error: {text}"
+          SlowConsumer(subject) -> "slow consumer: {subject}"
+        }
+        if got.starts_with(want) {
+          return got.slice(want.len() + 2, got.len())
+        }
+      }
+      none -> return "no {want} event"
+    }
+  }
+}
+
+fn next_text(sub: nats.Sub) -> String {
+  match sub.next_within(5_000) {
+    ok(got) -> {
+      match got {
+        some(m) -> m.text()
+        none -> "nothing came"
+      }
+    }
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ the same server
+
+fn test_a_dropped_connection_comes_back_with_its_subscriptions() -> ! {
+  let nc = nats.connect("nats://127.0.0.1:54222?name=binx-recover&reconnect_wait=100")?
+  let events = nc.events()
+  let subject = "recover.{time.now_ms()}"
+  let sub = nc.subscribe(subject)?
+  let queue = nc.queue_subscribe("{subject}.q", "workers")?
+  nc.flush()?
+
+  kick(54222, nc)?
+  assert_eq(next_event(events, "disconnected").len() > 0, true)
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:54222")
+  assert_eq(nc.stats().reconnects, 1)
+  assert_eq(nc.is_connected(), true)
+
+  // Both subscriptions work again.
+  nc.publish(subject, "after the drop")?
+  nc.publish("{subject}.q", "to the group")?
+  assert_eq(next_text(sub), "after the drop")
+  assert_eq(next_text(queue), "to the group")
+  nc.close()
+}
+
+fn answer(sub: nats.Sub) {
+  for m in sub.messages {
+    let _ = m.respond("still here")
+  }
+}
+
+fn test_requests_work_after_a_drop() -> ! {
+  let nc = nats.connect("nats://127.0.0.1:54222?reconnect_wait=100")?
+  let events = nc.events()
+  let subject = "recover-req.{time.now_ms()}"
+  let svc = nc.subscribe(subject)?
+  spawn answer(svc)
+  nc.flush()?
+  assert_eq(nc.request(subject, "before", 5_000)?.text(), "still here")
+  kick(54222, nc)?
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:54222")
+  // The answers' subscription came back too.
+  assert_eq(nc.request(subject, "after", 5_000)?.text(), "still here")
+  nc.close()
+}
+
+fn test_an_auto_unsubscribe_survives_a_drop() -> ! {
+  let nc = nats.connect("nats://127.0.0.1:54222?reconnect_wait=100")?
+  let events = nc.events()
+  let subject = "recover-auto.{time.now_ms()}"
+  let sub = nc.subscribe(subject)?
+  sub.auto_unsubscribe(3)?
+  nc.publish(subject, "1")?
+  assert_eq(next_text(sub), "1")
+  kick(54222, nc)?
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:54222")
+  for i in 2..6 {
+    nc.publish(subject, "{i}")?
+  }
+  var got: List[String] = []
+  for m in sub.messages {
+    got.push(m.text())
+  }
+  assert_eq(got.join(","), "2,3")
+  nc.close()
+}
+
+fn test_without_reconnecting_a_drop_closes_it() -> ! {
+  let nc = nats.connect("nats://127.0.0.1:54222?reconnect=false")?
+  let events = nc.events()
+  let sub = nc.subscribe("recover-none.{time.now_ms()}")?
+  kick(54222, nc)?
+  assert_eq(next_event(events, "closed").len() > 0, true)
+  assert_eq(nc.status(), "closed")
+  // Its subscriptions end, saying why.
+  assert_eq((sub.next() ?? nats.msg("", "ended")).text(), "ended")
+  match nc.publish("x", "y") {
+    ok -> return Failed("published on a closed connection")
+    err(e) -> assert_eq(e.fields["closed"] ?? "", "yes")
+  }
+}
+
+// ================================================================ a cluster
+
+fn test_a_cluster_moves_to_another_server() -> ! {
+  // Given only server 2, it learns about server 1 from it.
+  let nc = nats.connect("nats://localhost:54232?no_randomize=true&reconnect_wait=100")?
+  let events = nc.events()
+  var learned = false
+  for url in nc.servers() {
+    if url == "nats://localhost:54231" {
+      learned = true
+    }
+  }
+  assert_eq(learned, true)
+  let subject = "cluster.{time.now_ms()}"
+  let sub = nc.subscribe(subject)?
+  nc.flush()?
+
+  // Dropped by server 2: it moves to server 1, the next one.
+  kick(54232, nc)?
+  assert_eq(next_event(events, "reconnected"), "nats://localhost:54231")
+  nc.publish(subject, "through server 1")?
+  assert_eq(next_text(sub), "through server 1")
+
+  // A message published to the other server comes through the cluster.
+  let other = nats.connect("nats://127.0.0.1:54232?ignore_discovered=true")?
+  assert_eq(other.servers().join(","), "nats://127.0.0.1:54232")
+  other.publish(subject, "from server 2")?
+  other.close()
+  assert_eq(next_text(sub), "from server 2")
+
+  nc.close()
+}

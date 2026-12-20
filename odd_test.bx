@@ -1,0 +1,1053 @@
+/*
+  What a real server rarely does: pretend NATS servers, written here,
+  play each case (a wrong greeting, a server that stops answering pings,
+  protocol garbage, a cluster announcing servers, lame duck mode, a server
+  that goes away and comes back). No Docker needed. Ports 25800 to 25899.
+*/
+
+import nats
+import net
+import time
+
+// ================================================================ a pretend server
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+fn info(extra: String) -> String {
+  "INFO \{\"server_id\":\"FAKE\",\"version\":\"2.12.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"client_id\":7{extra}}\r\n"
+}
+
+/*
+  A client connection seen from the server. A process reads it: each line
+  the client sends comes through `lines`, and the data after a PUB or HPUB
+  line comes next, as "DATA:" and the data.
+*/
+type Wire {
+  c: net.Conn
+  lines: Channel[String]
+
+  // The next line, without its \r\n; "" once the client closed.
+  fn line(self) -> String {
+    self.lines.receive_within(5_000) ?? ""
+  }
+
+  // Lines until one starts with `prefix` (that one included).
+  fn until(self, prefix: String) -> List[String] {
+    var out: List[String] = []
+    while true {
+      let l = self.line()
+      out.push(l)
+      if l == "" or l.starts_with(prefix) {
+        return out
+      }
+    }
+  }
+
+  // The data after the PUB line just read.
+  fn data(self) -> String {
+    let d = self.line()
+    if d.starts_with("DATA:") {
+      return d.slice(5, d.len())
+    }
+    "no data: {d}"
+  }
+
+  fn send(self, text: String) {
+    let _ = self.c.write(text)
+  }
+}
+
+fn wire(c: net.Conn) -> Wire {
+  let lines: Channel[String] = channel()
+  spawn read_lines(c, lines)
+  Wire(c, lines)
+}
+
+fn read_lines(c: net.Conn, out: Channel[String]) {
+  var buf = ""
+  // The size of the data still to come after a PUB line, or -1.
+  var want = -1
+  while true {
+    if want >= 0 {
+      if buf.len() >= want + 2 {
+        out.send("DATA:" + buf.slice(0, want))
+        buf = buf.slice(want + 2, buf.len())
+        want = -1
+        continue
+      }
+    } else {
+      match buf.find("\r\n") {
+        some(at) -> {
+          let l = buf.slice(0, at)
+          buf = buf.slice(at + 2, buf.len())
+          out.send(l)
+          if l.starts_with("PUB ") or l.starts_with("HPUB ") {
+            let parts = l.split(" ")
+            want = parts[parts.len() - 1].to_int() ?? 0
+          }
+          continue
+        }
+        none -> {}
+      }
+    }
+    match c.read_bytes() {
+      some(b) -> buf = buf + (b.to_string() ?? "")
+      none -> {
+        out.close()
+        return
+      }
+    }
+  }
+}
+
+// Accepts a client, greets it, and answers its first PING: logged in.
+fn greet(l: net.Listener, extra: String) -> Wire {
+  let c = l.accept() ?? panic("no client")
+  let w = wire(c)
+  w.send(info(extra))
+  let _ = w.until("PING")
+  w.send("PONG\r\n")
+  w
+}
+
+fn has(lines: List[String], want: String) -> Bool {
+  for l in lines {
+    if l == want {
+      return true
+    }
+  }
+  false
+}
+
+// Answers the client's pings until it leaves.
+fn idle(w: Wire) {
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    if line == "PING" {
+      w.send("PONG\r\n")
+    }
+  }
+}
+
+fn client(port: Int, settings: String) -> nats.Conn {
+  nats.connect("nats://127.0.0.1:{port}?reconnect_wait=10&{settings}") ?? panic("can't connect to the pretend server")
+}
+
+fn refusal(url: String) -> String {
+  match nats.connect(url) {
+    ok(_) -> "connected"
+    err(e) -> e.message
+  }
+}
+
+// The text of the next event of a kind.
+fn next_event(events: Channel[nats.Event], want: String) -> String {
+  while true {
+    match events.receive_within(5_000) {
+      some(e) -> {
+        let got = match e {
+          Disconnected(why) -> "disconnected: {why}"
+          Reconnected(url) -> "reconnected: {url}"
+          Closed(why) -> "closed: {why}"
+          LameDuck -> "lame duck: "
+          Discovered(urls) -> "discovered: {urls.join(",")}"
+          ServerError(text) -> "server error: {text}"
+          SlowConsumer(subject) -> "slow consumer: {subject}"
+        }
+        if got.starts_with(want) {
+          return got.slice(want.len() + 2, got.len())
+        }
+      }
+      none -> return "no {want} event"
+    }
+  }
+}
+
+fn closed_why(conn: nats.Conn, events: Channel[nats.Event]) -> String {
+  let why = next_event(events, "closed")
+  // One more question: answered once the step that closed it finished.
+  let _ = conn.status()
+  why
+}
+
+// ================================================================ connecting
+
+fn says(l: net.Listener, text: String) {
+  let c = l.accept() ?? panic("no client")
+  let _ = c.write(text)
+  time.sleep(500)
+  c.close()
+}
+
+fn test_a_server_that_isnt_nats() -> ! {
+  let l = listen(25800)
+  spawn says(l, "HTTP/1.1 400 Bad Request\r\n\r\n")
+  assert_eq(refusal("nats://127.0.0.1:25800"), "nats: something the server sent that NATS doesn't have: HTTP/1.1")
+}
+
+fn test_a_server_that_starts_with_something_else() -> ! {
+  let l = listen(25801)
+  spawn says(l, "PING\r\n")
+  assert_eq(refusal("nats://127.0.0.1:25801"), "nats: the server didn't start with INFO: is it a NATS server?")
+}
+
+fn test_a_server_that_closes_while_connecting() -> ! {
+  let l = listen(25802)
+  spawn says(l, "")
+  assert_eq(refusal("nats://127.0.0.1:25802"), "nats: the server closed the connection while connecting")
+}
+
+fn silent_server(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  time.sleep(2_000)
+  c.close()
+}
+
+fn test_a_server_that_says_nothing() -> ! {
+  let l = listen(25803)
+  spawn silent_server(l)
+  let started = time.now_ms()
+  assert_eq(refusal("nats://127.0.0.1:25803?connect_timeout=300"), "nats: the server didn't answer in time while connecting")
+  assert_eq(time.now_ms() - started < 1_500, true)
+}
+
+fn refuses_login(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let w = wire(c)
+  w.send(info(",\"auth_required\":true"))
+  let _ = w.until("PING")
+  w.send("-ERR 'Authorization Violation'\r\n")
+  time.sleep(300)
+  c.close()
+}
+
+fn test_a_login_refused() -> ! {
+  let l = listen(25804)
+  spawn refuses_login(l)
+  match nats.connect("nats://ana:wrong@127.0.0.1:25804") {
+    ok(_) -> panic("logged in")
+    err(e) -> {
+      assert_eq(e.message, "nats: Authorization Violation")
+      assert_eq(e.fields["server"] ?? "", "Authorization Violation")
+    }
+  }
+}
+
+fn connect_line(l: net.Listener, out: Channel[String]) {
+  let c = l.accept() ?? panic("no client")
+  let w = wire(c)
+  w.send(info(""))
+  let lines = w.until("PING")
+  out.send(lines[0])
+  w.send("PONG\r\n")
+  idle(w)
+}
+
+fn test_what_connect_says() -> ! {
+  let l = listen(25805)
+  let seen: Channel[String] = channel()
+  spawn connect_line(l, seen)
+  let nc = nats.connect("nats://ana:s3cret@127.0.0.1:25805?name=orders&no_echo=true&reconnect=false")?
+  let line = seen.receive_within(5_000) ?? ""
+  assert_eq(line, "CONNECT \{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"lang\":\"binx\",\"version\":\"0.1.0\",\"protocol\":1,\"echo\":false,\"headers\":true,\"no_responders\":true,\"name\":\"orders\",\"user\":\"ana\",\"pass\":\"s3cret\"}")
+  nc.close()
+
+  let l2 = listen(25806)
+  spawn connect_line(l2, seen)
+  let t = nats.connect("nats://my-token@127.0.0.1:25806?reconnect=false")?
+  assert_eq((seen.receive_within(5_000) ?? "").ends_with("\"auth_token\":\"my-token\"}"), true)
+  t.close()
+}
+
+fn test_no_server_answers() -> ! {
+  // Nothing listens on these ports.
+  assert_eq(refusal("nats://127.0.0.1:25807?connect_timeout=500").starts_with("nats: "), true)
+  let many = refusal("nats://127.0.0.1:25807,nats://127.0.0.1:25808?connect_timeout=500")
+  assert_eq(many.starts_with("nats: none of the 2 servers could be reached; the last said: nats: "), true)
+}
+
+fn late_server(port: Int) {
+  time.sleep(300)
+  let l = listen(port)
+  let w = greet(l, "")
+  time.sleep(2_000)
+  w.c.close()
+}
+
+fn test_retrying_until_a_server_answers() -> ! {
+  spawn late_server(25809)
+  let nc = nats.connect("nats://127.0.0.1:25809?retry_on_failed_connect=true&reconnect_wait=100&connect_timeout=500")?
+  assert_eq(nc.is_connected(), true)
+  nc.close()
+  // A limit to the tries.
+  let started = time.now_ms()
+  assert_eq(refusal("nats://127.0.0.1:25810?retry_on_failed_connect=true&max_reconnects=2&reconnect_wait=50&connect_timeout=200").starts_with("nats: "), true)
+  assert_eq(time.now_ms() - started < 5_000, true)
+}
+
+// ================================================================ what the server sends
+
+fn pings_then_waits(l: net.Listener, out: Channel[String]) {
+  let w = greet(l, "")
+  w.send("PING\r\n")
+  out.send(w.line())
+  idle(w)
+}
+
+fn test_a_ping_from_the_server_is_answered() -> ! {
+  let l = listen(25811)
+  let seen: Channel[String] = channel()
+  spawn pings_then_waits(l, seen)
+  let nc = client(25811, "")
+  assert_eq(seen.receive_within(5_000) ?? "", "PONG")
+  nc.close()
+}
+
+fn never_pongs(l: net.Listener) {
+  let w = greet(l, "")
+  // Reads, never answers.
+  let _ = w.until("never answers")
+}
+
+fn test_a_server_that_stops_answering_pings() -> ! {
+  let l = listen(25812)
+  spawn never_pongs(l)
+  let nc = client(25812, "ping_interval=100&max_pings_out=2&reconnect=false")
+  let events = nc.events()
+  assert_eq(closed_why(nc, events), "stale connection: 2 pings without an answer")
+}
+
+fn sends_then_closes(l: net.Listener, text: String) {
+  let w = greet(l, "")
+  w.send(text)
+  time.sleep(200)
+  w.c.close()
+}
+
+fn ended_by(port: Int, text: String) -> String {
+  let l = listen(port)
+  spawn sends_then_closes(l, text)
+  let nc = client(port, "reconnect=false")
+  let events = nc.events()
+  closed_why(nc, events)
+}
+
+fn test_the_server_says_why_it_closes() -> ! {
+  assert_eq(ended_by(25813, "-ERR 'Stale Connection'\r\n"), "Stale Connection")
+}
+
+fn test_a_server_that_just_closes() -> ! {
+  assert_eq(ended_by(25814, ""), "the server closed the connection")
+}
+
+fn test_protocol_garbage() -> ! {
+  assert_eq(ended_by(25815, "WHAT\r\n"), "nats: something the server sent that NATS doesn't have: WHAT")
+  assert_eq(ended_by(25816, "MSG a\r\n"), "nats: a MSG line that can't be read")
+  assert_eq(ended_by(25817, "MSG a 1 -5\r\n"), "nats: a message of an impossible size")
+  assert_eq(ended_by(25818, "HMSG a 1\r\n"), "nats: an HMSG line that can't be read")
+  assert_eq(ended_by(25819, "HMSG a 1 10 5\r\n"), "nats: a message of an impossible size")
+  assert_eq(ended_by(25820, "INFO \{nope\r\n"), "nats: an INFO that can't be read")
+  var long = "x"
+  while long.len() < 70_000 {
+    long = long + long
+  }
+  assert_eq(ended_by(25821, long), "nats: a line of more than 64 KB from the server")
+}
+
+fn test_lowercase_and_acknowledgements() -> ! {
+  let l = listen(25822)
+  spawn lowercase_server(l)
+  let nc = client(25822, "")
+  let sub = nc.subscribe("a")?
+  match sub.next_within(5_000) ?? none {
+    some(m) -> assert_eq(m.text(), "hi")
+    none -> panic("nothing came")
+  }
+  nc.close()
+}
+
+fn lowercase_server(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("SUB")
+  w.send("+OK\r\nmsg a 1 2\r\nhi\r\n")
+  idle(w)
+}
+
+fn odd_messages(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("SUB")
+  // For no subscription, then headers that can't be read, then one with
+  // a reply subject and headers, sent in two pieces.
+  w.send("MSG a 99 1\r\nx\r\n")
+  w.send("HMSG a 1 6 6\r\nBROKEN\r\n")
+  w.send("HMSG a 1 answers.here 25 27\r\nNATS/1.0\r\nCity: Laval\r\n\r\n")
+  time.sleep(50)
+  w.send("ok\r\n")
+  idle(w)
+}
+
+fn test_odd_messages() -> ! {
+  let l = listen(25823)
+  spawn odd_messages(l)
+  let nc = client(25823, "")
+  let events = nc.events()
+  let sub = nc.subscribe("a")?
+  assert_eq(next_event(events, "server error"), "a message on a with headers that can't be read")
+  match sub.next_within(5_000) ?? none {
+    some(m) -> {
+      assert_eq(m.text(), "ok")
+      assert_eq(m.reply, "answers.here")
+      assert_eq(m.header_value("City") ?? "", "Laval")
+    }
+    none -> panic("nothing came")
+  }
+  nc.close()
+}
+
+// ================================================================ the server changes
+
+fn announces(l: net.Listener) {
+  let w = greet(l, ",\"connect_urls\":[\"127.0.0.1:25824\"]")
+  let _ = w.until("PING")
+  w.send("PONG\r\n")
+  // A new server, one that can't be read, a smaller limit, lame duck.
+  w.send(info(",\"connect_urls\":[\"127.0.0.1:25824\",\"10.0.0.2:4222\",\"[::1\"],\"max_payload\":100"))
+  w.send(info(",\"ldm\":true,\"max_payload\":100"))
+  idle(w)
+}
+
+fn test_announced_servers_and_lame_duck() -> ! {
+  let l = listen(25824)
+  spawn announces(l)
+  let nc = client(25824, "")
+  let events = nc.events()
+  nc.flush()?
+  assert_eq(next_event(events, "discovered"), "127.0.0.1:25824,10.0.0.2:4222,[::1")
+  assert_eq(next_event(events, "lame duck"), "")
+  assert_eq(nc.servers().join(","), "nats://127.0.0.1:25824,nats://10.0.0.2:4222")
+  assert_eq(nc.max_payload(), 100)
+  // The limit now is the new one.
+  match nc.publish("a", filled(101)) {
+    ok -> panic("a message too big for the server now")
+    err(e) -> assert_eq(e.fields["max_payload"] ?? "", "100")
+  }
+  nc.close()
+}
+
+fn filled(n: Int) -> String {
+  var s = "x"
+  while s.len() < n {
+    s = s + s
+  }
+  s.slice(0, n)
+}
+
+fn test_announced_servers_ignored() -> ! {
+  let l = listen(25825)
+  spawn announces_once(l)
+  let nc = client(25825, "ignore_discovered=true")
+  nc.flush()?
+  assert_eq(nc.servers().join(","), "nats://127.0.0.1:25825")
+  nc.close()
+}
+
+fn announces_once(l: net.Listener) {
+  let w = greet(l, ",\"connect_urls\":[\"10.0.0.9:4222\"]")
+  let _ = w.until("PING")
+  w.send("PONG\r\n")
+  w.send(info(",\"connect_urls\":[\"10.0.0.9:4222\"]"))
+  idle(w)
+}
+
+fn no_headers(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let w = wire(c)
+  w.send("INFO \{\"server_id\":\"OLD\",\"version\":\"2.1.0\",\"max_payload\":1048576}\r\n")
+  let _ = w.until("PING")
+  w.send("PONG\r\n")
+  idle(w)
+}
+
+fn test_a_server_without_headers() -> ! {
+  let l = listen(25826)
+  spawn no_headers(l)
+  let nc = client(25826, "")
+  match nc.publish_msg(nats.msg("a", "x").header("A", "1")) {
+    ok -> panic("headers to an old server")
+    err(e) -> assert_eq(e.message, "nats: this server doesn't take headers (NATS 2.2 and later do)")
+  }
+  match nc.request_msg(nats.msg("a", "x").header("A", "1"), 1_000) {
+    ok(_) -> panic("headers to an old server")
+    err(e) -> assert_eq(e.message, "nats: this server doesn't take headers (NATS 2.2 and later do)")
+  }
+  nc.close()
+}
+
+fn forbids(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("SUB")
+  w.send("-ERR 'Permissions Violation for Subscription to \"secret\"'\r\n")
+  w.send("-ERR 'Invalid Subject'\r\n")
+  idle(w)
+}
+
+fn test_refusals_that_keep_the_connection() -> ! {
+  let l = listen(25827)
+  spawn forbids(l)
+  let nc = client(25827, "")
+  let events = nc.events()
+  let _ = nc.subscribe("secret")?
+  assert_eq(next_event(events, "server error"), "Permissions Violation for Subscription to \"secret\"")
+  assert_eq(next_event(events, "server error"), "Invalid Subject")
+  assert_eq(nc.is_connected(), true)
+  nc.close()
+}
+
+// ================================================================ answers
+
+fn answers_late(l: net.Listener) {
+  let w = greet(l, "")
+  let lines = w.until("PUB")
+  // The request's reply subject: _INBOX.<prefix>.<id>
+  let parts = lines[lines.len() - 1].split(" ")
+  let reply = parts[2]
+  let _ = w.data()
+  time.sleep(400)
+  // Too late, and an answer for a request nobody made.
+  w.send("MSG {reply} 1 4\r\nlate\r\n")
+  w.send("MSG {reply}x 1 4\r\nnone\r\n")
+  idle(w)
+}
+
+fn test_an_answer_after_the_time_is_ignored() -> ! {
+  let l = listen(25828)
+  spawn answers_late(l)
+  let nc = client(25828, "")
+  match nc.request("slow", "x", 200) {
+    ok(_) -> panic("answered in time?")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  time.sleep(500)
+  nc.flush()?
+  nc.close()
+}
+
+fn test_a_time_limit_on_a_silent_server() -> ! {
+  let l = listen(25829)
+  spawn never_pongs(l)
+  let nc = client(25829, "timeout=200")
+  match nc.flush() {
+    ok -> panic("flushed without a PONG")
+    err(e) -> {
+      assert_eq(e.message, "nats: no answer in 200 ms")
+      assert_eq(e.fields["timeout"] ?? "", "yes")
+    }
+  }
+  nc.close()
+}
+
+// ================================================================ reconnecting
+
+type Seen {
+  lines: List[String]
+  data: List[String]
+}
+
+// The first connection is dropped after its subscriptions; the second
+// one records what the client sends to restore them.
+fn drops_then_records(l: net.Listener, out: Channel[Seen]) {
+  let first = greet(l, "")
+  let _ = first.until("UNSUB")
+  first.c.close()
+  let w = greet(l, "")
+  var lines: List[String] = []
+  var data: List[String] = []
+  while true {
+    let line = w.line()
+    if line == "" {
+      out.send(Seen(lines, data))
+      return
+    }
+    if line.starts_with("PUB ") {
+      data.push(w.data())
+    }
+    if line == "PING" {
+      w.send("PONG\r\n")
+    }
+    lines.push(line)
+  }
+}
+
+fn test_subscriptions_and_held_messages_come_back() -> ! {
+  let l = listen(25830)
+  let seen: Channel[Seen] = channel()
+  spawn drops_then_records(l, seen)
+  let nc = client(25830, "")
+  let events = nc.events()
+  let _orders = nc.subscribe("orders.>")?
+  let b = nc.queue_subscribe("jobs", "workers")?
+  b.auto_unsubscribe(5)?
+  assert_eq(next_event(events, "disconnected"), "the server closed the connection")
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:25830")
+  nc.publish("orders.montreal", "kept")?
+  nc.flush()?
+  nc.close()
+  let s = seen.receive_within(5_000) ?? Seen(["nothing recorded"], [])
+  assert_eq(has(s.lines, "SUB orders.> 1"), true)
+  assert_eq(has(s.lines, "SUB jobs workers 2"), true)
+  assert_eq(has(s.lines, "UNSUB 2 5"), true)
+  assert_eq(s.data.join(","), "kept")
+}
+
+// Drops the first connection, refuses for a while, then lets it in.
+fn away_then_back(port: Int, out: Channel[Seen]) {
+  let l = listen(port)
+  let first = greet(l, "")
+  let _ = first.until("SUB")
+  first.c.close()
+  l.close_listener()
+  time.sleep(400)
+  let l2 = listen(port)
+  let w = greet(l2, "")
+  var lines: List[String] = []
+  var data: List[String] = []
+  while true {
+    let line = w.line()
+    if line == "" {
+      out.send(Seen(lines, data))
+      return
+    }
+    if line.starts_with("PUB ") {
+      data.push(w.data())
+    }
+    if line == "PING" {
+      w.send("PONG\r\n")
+    }
+    lines.push(line)
+  }
+}
+
+fn flush_now(nc: nats.Conn, out: Channel[String]) {
+  match nc.flush() {
+    ok -> out.send("flushed")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_while_away_messages_wait_and_flushes_wait() -> ! {
+  let seen: Channel[Seen] = channel()
+  spawn away_then_back(25831, seen)
+  time.sleep(50)
+  let nc = client(25831, "reconnect_wait=100&reconnect_buffer=30&connect_timeout=200")
+  let events = nc.events()
+  let _a = nc.subscribe("a")?
+  assert_eq(next_event(events, "disconnected"), "the server closed the connection")
+  assert_eq(nc.status(), "reconnecting")
+  assert_eq(nc.connected_url(), "")
+
+  // Kept until it's back, up to reconnect_buffer bytes.
+  nc.publish("a", "while away")?
+  match nc.publish("a", "this one is too much to keep") {
+    ok -> panic("more than reconnect_buffer kept")
+    err(e) -> assert_eq(e.fields["reconnecting"] ?? "", "yes")
+  }
+  let flushed: Channel[String] = channel()
+  spawn flush_now(nc, flushed)
+  // Subscribing and draining while away work once it's back.
+  let _late = nc.subscribe("b")?
+
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:25831")
+  assert_eq(flushed.receive_within(5_000) ?? "", "flushed")
+  nc.close()
+  let s = seen.receive_within(5_000) ?? Seen(["nothing recorded"], [])
+  assert_eq(s.data.join(","), "while away")
+  assert_eq(has(s.lines, "SUB a 1"), true)
+  assert_eq(has(s.lines, "SUB b 2"), true)
+}
+
+fn drops_once(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("PING")
+  w.c.close()
+  l.close_listener()
+}
+
+fn test_a_flush_when_the_connection_is_lost() -> ! {
+  let l = listen(25832)
+  spawn drops_once(l)
+  let nc = client(25832, "max_reconnects=1&connect_timeout=100")
+  match nc.flush() {
+    ok -> panic("flushed on a lost connection")
+    err(e) -> {
+      assert_eq(e.message.starts_with("nats: the connection was lost (the server closed the connection); reconnecting"), true)
+      assert_eq(e.fields["reconnecting"] ?? "", "yes")
+    }
+  }
+  nc.close()
+}
+
+fn test_giving_up_after_max_reconnects() -> ! {
+  let l = listen(25833)
+  spawn sends_then_closes(l, "")
+  let nc = client(25833, "max_reconnects=2&connect_timeout=100")
+  let events = nc.events()
+  l.close_listener()
+  assert_eq(closed_why(nc, events), "the server closed the connection; no server answered after 2 tries each")
+}
+
+fn test_reconnecting_without_a_buffer() -> ! {
+  let l = listen(25834)
+  spawn drops_once(l)
+  let nc = client(25834, "reconnect_buffer=0&max_reconnects=-1&reconnect_wait=50&connect_timeout=100")
+  let events = nc.events()
+  nc.flush() catch e {}
+  assert_eq(next_event(events, "disconnected"), "the server closed the connection")
+  match nc.publish("a", "x") {
+    ok -> panic("kept without a buffer")
+    err(e) -> assert_eq(e.fields["reconnecting"] ?? "", "yes")
+  }
+  nc.close()
+}
+
+fn drains_while_away(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("UNSUB")
+  w.c.close()
+  l.close_listener()
+}
+
+fn test_a_subscription_draining_when_the_connection_is_lost() -> ! {
+  let l = listen(25835)
+  spawn drains_while_away(l)
+  let nc = client(25835, "max_reconnects=1&connect_timeout=100")
+  let sub = nc.subscribe("a")?
+  // The server never answers the drain's PING: the drain ends when the
+  // connection is lost, since the server forgot the subscription with it.
+  match sub.drain() {
+    ok -> {}
+    err(e) -> panic("drain failed: {e.message}")
+  }
+  nc.close()
+}
+
+fn test_a_connection_lost_while_draining() -> ! {
+  let l = listen(25836)
+  spawn drains_while_away(l)
+  let nc = client(25836, "")
+  let events = nc.events()
+  let _a = nc.subscribe("a")?
+  nc.drain()?
+  // Draining doesn't reconnect: it ends.
+  assert_eq(next_event(events, "closed"), "the server closed the connection")
+}
+
+fn test_a_drain_that_takes_too_long() -> ! {
+  let l = listen(25837)
+  spawn sends_message_and_waits(l)
+  let nc = client(25837, "drain_timeout=300")
+  let _a = nc.subscribe("a")?
+  time.sleep(100)
+  // Nobody reads the subscription: the drain gives up and closes.
+  let started = time.now_ms()
+  nc.drain()?
+  assert_eq(time.now_ms() - started < 2_000, true)
+  assert_eq(nc.status(), "closed")
+}
+
+fn sends_message_and_waits(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("SUB")
+  w.send("MSG a 1 1\r\nx\r\nMSG a 1 1\r\ny\r\n")
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    if line == "PING" {
+      w.send("PONG\r\n")
+    }
+  }
+}
+
+fn test_a_subscription_whose_reader_stopped() -> ! {
+  let l = listen(25838)
+  let seen: Channel[List[String]] = channel()
+  let go: Channel[Bool] = channel()
+  spawn records_unsub(l, go, seen)
+  let nc = client(25838, "")
+  let sub = nc.subscribe("a")?
+  nc.flush()?
+  // The program closes its end: at the next message, the subscription
+  // ends at the server too.
+  sub.messages.close()
+  go.send(true)
+  let lines = seen.receive_within(5_000) ?? []
+  assert_eq(has(lines, "UNSUB 1"), true)
+  nc.close()
+}
+
+fn records_unsub(l: net.Listener, go: Channel[Bool], out: Channel[List[String]]) {
+  let w = greet(l, "")
+  let _ = w.until("SUB")
+  let _ = w.until("PING")
+  w.send("PONG\r\n")
+  let _ = go.receive_within(5_000)
+  w.send("MSG a 1 1\r\nx\r\n")
+  var lines: List[String] = []
+  while true {
+    let line = w.line()
+    if line == "PING" {
+      w.send("PONG\r\n")
+    }
+    lines.push(line)
+    if line.starts_with("UNSUB") or line == "" {
+      out.send(lines)
+      return
+    }
+  }
+}
+
+// ================================================================ tracing
+
+fn test_a_tracer_sees_each_operation() -> ! {
+  let l = listen(25839)
+  spawn answers_and_waits(l)
+  let spans: Channel[String] = channel()
+  let nc = client(25839, "").traced(fn(attrs: List[String]) -> String {
+    spans.send("start {attrs.join(" ")}")
+    "t1"
+  }, fn(token: String, attrs: List[String]) {
+    spans.send("end {token} {attrs.join(" ")}")
+  })
+  nc.publish("orders.new", "x")?
+  assert_eq(spans.receive_within(5_000) ?? "", "start messaging.system nats messaging.operation.name publish messaging.destination.name orders.new")
+  assert_eq(spans.receive_within(5_000) ?? "", "end t1 ")
+  match nc.request("nobody", "x", 300) {
+    ok(_) -> panic("answered?")
+    err(_) -> {}
+  }
+  assert_eq((spans.receive_within(5_000) ?? "").starts_with("start messaging.system nats messaging.operation.name request"), true)
+  assert_eq(spans.receive_within(5_000) ?? "", "end t1 error.type nats error.message timeout")
+  nc.close()
+  // A failure is reported too.
+  match nc.publish("x", "y") {
+    ok -> panic("published on a closed connection")
+    err(_) -> {}
+  }
+  let _ = spans.receive_within(5_000)
+  assert_eq((spans.receive_within(5_000) ?? "").starts_with("end t1 error.type nats error.message nats: the connection is closed"), true)
+  match nc.request("x", "y", 300) {
+    ok(_) -> panic("asked on a closed connection")
+    err(_) -> {}
+  }
+  let _ = spans.receive_within(5_000)
+  assert_eq((spans.receive_within(5_000) ?? "").starts_with("end t1 error.type nats error.message nats: the connection is closed"), true)
+}
+
+fn answers_and_waits(l: net.Listener) {
+  let w = greet(l, "")
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    if line == "PING" {
+      w.send("PONG\r\n")
+    }
+  }
+}
+
+// ================================================================ more edges
+
+fn test_a_request_needs_some_time() -> ! {
+  let l = listen(25840)
+  spawn answers_and_waits(l)
+  let nc = client(25840, "")
+  match nc.request("a", "x", 0) {
+    ok(_) -> return Failed("a request with no time")
+    err(e) -> assert_eq(e.message, "nats: a request waits at least 1 ms, got 0")
+  }
+  nc.close()
+}
+
+// Drops the client, then accepts its reconnect without ever greeting it.
+fn drops_then_stalls(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("PING")
+  w.c.close()
+  let c = l.accept() ?? panic("no client")
+  time.sleep(2_000)
+  c.close()
+}
+
+fn test_calls_while_a_reconnect_is_stuck_have_a_time_limit() -> ! {
+  let l = listen(25841)
+  spawn drops_then_stalls(l)
+  let nc = client(25841, "timeout=150&connect_timeout=1500&max_reconnects=1")
+  let events = nc.events()
+  nc.flush() catch e {}
+  let _ = next_event(events, "disconnected")
+  // The connection's process is busy connecting: no answer in time.
+  match nc.subscribe("a") {
+    ok(_) -> return Failed("subscribed while stuck")
+    err(e) -> assert_eq(e.message, "nats: no answer in 150 ms")
+  }
+  match nc.request("a", "x", 1_000) {
+    ok(_) -> return Failed("asked while stuck")
+    err(e) -> assert_eq(e.message, "nats: no answer in 150 ms")
+  }
+  nc.close()
+}
+
+// Answers PINGs two at a time, and an extra PONG nobody asked for.
+fn pongs_in_pairs(l: net.Listener) {
+  let w = greet(l, "")
+  w.send("PONG\r\n")
+  var pings = 0
+  while true {
+    let line = w.line()
+    if line == "" {
+      return
+    }
+    if line == "PING" {
+      pings += 1
+      if pings % 2 == 0 {
+        w.send("PONG\r\nPONG\r\n")
+      }
+    }
+  }
+}
+
+fn drain_sub(sub: nats.Sub, out: Channel[String]) {
+  match sub.drain() {
+    ok -> out.send("drained")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_a_subscription_drained_while_the_connection_drains() -> ! {
+  let l = listen(25842)
+  spawn pongs_in_pairs(l)
+  let nc = client(25842, "")
+  let sub = nc.subscribe("a")?
+  let done: Channel[String] = channel()
+  spawn drain_sub(sub, done)
+  time.sleep(100)
+  // Its PING waits for a partner: the connection's drain sends it.
+  nc.drain()?
+  assert_eq(done.receive_within(5_000) ?? "", "drained")
+  assert_eq(nc.status(), "closed")
+}
+
+fn drain_conn(nc: nats.Conn, out: Channel[String]) {
+  match nc.drain() {
+    ok -> out.send("drained")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_draining_with_nothing_subscribed() -> ! {
+  let l = listen(25843)
+  spawn pongs_in_pairs(l)
+  let nc = client(25843, "drain_timeout=200")
+  nc.drain()?
+  assert_eq(nc.status(), "closed")
+  // The drain's timer still comes, to a closed connection.
+  time.sleep(300)
+  assert_eq(nc.status(), "closed")
+}
+
+fn test_draining_twice() -> ! {
+  let l = listen(25847)
+  spawn sends_message_and_waits(l)
+  let nc = client(25847, "drain_timeout=300")
+  // Nobody reads it: the first drain waits until its time is up.
+  let _a = nc.subscribe("a")?
+  time.sleep(100)
+  let done: Channel[String] = channel()
+  spawn drain_conn(nc, done)
+  time.sleep(50)
+  assert_eq(nc.status(), "draining")
+  spawn drain_conn(nc, done)
+  assert_eq(done.receive_within(5_000) ?? "", "drained")
+  assert_eq(done.receive_within(5_000) ?? "", "drained")
+  assert_eq(nc.status(), "closed")
+}
+
+// Holds the drain's PONG until the client's reader has stopped.
+fn pong_after_message(l: net.Listener, go: Channel[Bool]) {
+  let w = greet(l, "")
+  let _ = w.until("SUB")
+  let _ = w.until("PING")
+  w.send("PONG\r\n")
+  let _ = w.until("PING")
+  let _ = go.receive_within(5_000)
+  // For the subscription whose reader closed its end: it stops.
+  w.send("MSG a 1 1\r\nx\r\n")
+  time.sleep(200)
+  w.send("PONG\r\n")
+  idle(w)
+}
+
+fn test_a_subscription_that_ends_before_the_drain_answer() -> ! {
+  let l = listen(25844)
+  let go: Channel[Bool] = channel()
+  spawn pong_after_message(l, go)
+  let nc = client(25844, "")
+  let sub = nc.subscribe("a")?
+  nc.flush()?
+  sub.messages.close()
+  let done: Channel[String] = channel()
+  spawn drain_conn(nc, done)
+  time.sleep(50)
+  go.send(true)
+  assert_eq(done.receive_within(5_000) ?? "", "drained")
+  assert_eq(nc.status(), "closed")
+}
+
+fn ask_it(nc: nats.Conn, out: Channel[String]) {
+  match nc.request("slow", "x", 5_000) {
+    ok(_) -> out.send("answered")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn closes_with_request_waiting(l: net.Listener) {
+  let w = greet(l, "")
+  let _ = w.until("PUB")
+  time.sleep(100)
+  w.c.close()
+}
+
+fn test_a_request_waiting_when_the_connection_ends() -> ! {
+  let l = listen(25845)
+  spawn closes_with_request_waiting(l)
+  let nc = client(25845, "reconnect=false")
+  let done: Channel[String] = channel()
+  spawn ask_it(nc, done)
+  assert_eq(done.receive_within(5_000) ?? "", "nats: the connection is closed: the server closed the connection")
+}
+
+// After the client's CONNECT, PINGs as fast as it can: never a PONG.
+fn floods(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let _ = c.write(info(""))
+  var many = "PING\r\n"
+  while many.len() < 60_000 {
+    many = many + many
+  }
+  while c.write(many) {}
+}
+
+fn test_a_server_that_keeps_talking_cant_hold_connect() -> ! {
+  let l = listen(25846)
+  spawn floods(l)
+  let started = time.now_ms()
+  assert_eq(refusal("nats://127.0.0.1:25846?connect_timeout=300"), "nats: the server didn't answer in time while connecting")
+  assert_eq(time.now_ms() - started < 3_000, true)
+}

@@ -1,0 +1,245 @@
+// Services against a real NATS server. Run with ./test.sh.
+
+import json
+import nats
+import time
+
+// ---------------------------------------------------------------- helpers
+
+fn conn() -> nats.Conn {
+  nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    _ -> "other"
+  }
+}
+
+type Ping {
+  name: String
+  id: String
+  version: String
+}
+
+type EpInfo {
+  name: String
+  subject: String
+  queue_group: String
+}
+
+type Info {
+  name: String
+  id: String
+  description: String
+  endpoints: List[EpInfo]
+}
+
+type EpStats {
+  name: String
+  num_requests: Int
+  num_errors: Int
+  last_error: String
+  processing_time: Int
+  average_processing_time: Int
+}
+
+type Stats {
+  id: String
+  started: String
+  endpoints: List[EpStats]
+}
+
+// ---------------------------------------------------------------- answering
+
+fn test_a_service_answers_and_counts() -> ! {
+  let nc = conn()
+  var cfg = nats.service("tax", "1.2.0")
+  cfg.description = "Quebec sales tax"
+  cfg.metadata = {"province": "QC"}
+  let svc = nats.add_service(nc, cfg)?
+  svc.add_endpoint("svc_quote", fn(r: nats.Request) {
+    let cents = r.text().to_int() ?? -1
+    if cents < 0 {
+      r.error("400", "not a number") catch e {}
+    } else {
+      r.respond("{cents * 114975 / 100000}") catch e {}
+    }
+  })?
+  let client = conn()
+  assert_eq(client.request("svc_quote", "1000", 2_000)?.text(), "1149")
+  let bad = client.request("svc_quote", "abc", 2_000)?
+  assert_eq(bad.header_value("Nats-Service-Error") ?? "", "not a number")
+  assert_eq(bad.header_value("Nats-Service-Error-Code") ?? "", "400")
+  let st = svc.stats()
+  assert_eq(st.endpoints.len(), 1)
+  assert_eq(st.endpoints[0].requests, 2)
+  assert_eq(st.endpoints[0].errors, 1)
+  assert_eq(st.endpoints[0].last_error, "400:not a number")
+  assert_eq(st.endpoints[0].processing_time_ns > 0, true)
+  svc.reset()
+  assert_eq(svc.stats().endpoints[0].requests, 0)
+  let info = svc.info()
+  assert_eq(info.name, "tax")
+  assert_eq(info.version, "1.2.0")
+  assert_eq(info.endpoints[0].queue_group, "q")
+  svc.stop()
+  assert_eq(svc.stopped(), true)
+  match client.request("svc_quote", "1", 300) {
+    ok(_) -> return Failed("answered after stopping")
+    err(e) -> assert_eq(e.message != "", true)
+  }
+  // Stopping twice is fine.
+  svc.stop()
+}
+
+fn test_discovery() -> ! {
+  let nc = conn()
+  let svc = nats.add_service(nc, nats.service("svc_find", "0.1.0-beta.1+build.7"))?
+  svc.add_endpoint("svc_find_one", fn(r: nats.Request) { r.respond("one") catch e {} })?
+  let client = conn()
+  let ping_text = client.request("$SRV.PING.svc_find", "", 2_000)?.text()
+  assert_eq(ping_text.contains("\"type\":\"io.nats.micro.v1.ping_response\""), true)
+  let ping: Ping? = json.decode(ping_text)
+  let p = ping ?? panic("no ping")
+  assert_eq(p.id, svc.id)
+  assert_eq(p.version, "0.1.0-beta.1+build.7")
+  let info_text = client.request("$SRV.INFO.svc_find.{svc.id}", "", 2_000)?.text()
+  assert_eq(info_text.contains("io.nats.micro.v1.info_response"), true)
+  let info: Info? = json.decode(info_text)
+  let i = info ?? panic("no info")
+  assert_eq(i.endpoints[0].subject, "svc_find_one")
+  let _one = client.request("svc_find_one", "", 2_000)?
+  let stats_text = client.request("$SRV.STATS.svc_find", "", 2_000)?.text()
+  assert_eq(stats_text.contains("io.nats.micro.v1.stats_response"), true)
+  let stats: Stats? = json.decode(stats_text)
+  let s = stats ?? panic("no stats")
+  assert_eq(s.endpoints[0].num_requests, 1)
+  assert_eq(s.started != "", true)
+  // Every service answers $SRV.PING.
+  let inbox = client.new_inbox()
+  let sub = client.subscribe(inbox)?
+  client.publish_msg(nats.msg("$SRV.PING", "").reply_to(inbox))?
+  var mine = false
+  while true {
+    match sub.next_within(500)? {
+      some(m) -> if m.text().contains(svc.id) {
+        mine = true
+      }
+      none -> break
+    }
+  }
+  assert_eq(mine, true)
+  svc.stop()
+}
+
+fn test_groups_and_queues() -> ! {
+  let nc = conn()
+  let a = nats.add_service(nc, nats.service("svc_shared", "1.0.0"))?
+  let b = nats.add_service(conn(), nats.service("svc_shared", "1.0.0"))?
+  let orders = a.add_group("svc_orders")
+  orders.add_endpoint("create", fn(r: nats.Request) { r.respond("a") catch e {} })?
+  b.add_group("svc_orders").add_endpoint("create", fn(r: nats.Request) { r.respond("b") catch e {} })?
+  let client = conn()
+  var answers: List[String] = []
+  for _i in 0..20 {
+    answers.push(client.request("svc_orders.create", "", 2_000)?.text())
+  }
+  // Shared: each request answered once, by one of them.
+  let all = answers.join("")
+  assert_eq(all.len(), 20)
+  // Nested groups, another queue group, and no queue at all.
+  let v1 = orders.add_group("v1")
+  var e = nats.endpoint("list")
+  e.metadata = {"page": "10"}
+  v1.add_endpoint_with(e, fn(r: nats.Request) { r.respond("list") catch e2 {} })?
+  assert_eq(client.request("svc_orders.v1.list", "", 2_000)?.text(), "list")
+  let own = a.add_group_with_queue("svc_own", "mine")
+  own.add_endpoint("x", fn(r: nats.Request) { r.respond("x") catch e2 {} })?
+  var everyone = nats.endpoint("svc_everyone")
+  everyone.no_queue = true
+  a.add_endpoint_with(everyone, fn(r: nats.Request) { r.respond("all") catch e2 {} })?
+  var custom = nats.endpoint("custom")
+  custom.subject = "svc_custom.*"
+  custom.queue_group = "special"
+  a.add_endpoint_with(custom, fn(r: nats.Request) { r.respond(r.subject()) catch e2 {} })?
+  assert_eq(client.request("svc_custom.17", "", 2_000)?.text(), "svc_custom.17")
+  var queues: List[String] = []
+  for ep in a.info().endpoints {
+    queues.push("{ep.subject}={ep.queue_group}")
+  }
+  assert_eq(queues.join(","), "svc_orders.create=q,svc_orders.v1.list=q,svc_own.x=mine,svc_everyone=,svc_custom.*=special")
+  a.stop()
+  b.stop()
+}
+
+fn test_requests_carry_headers_and_bytes() -> ! {
+  let nc = conn()
+  let svc = nats.add_service(nc, nats.service("svc_echo", "1.0.0"))?
+  svc.add_endpoint("svc_echo", fn(r: nats.Request) {
+    let city = r.header_value("City") ?? "?"
+    let n = r.data().len()
+    let h = r.headers().len()
+    r.respond_msg(nats.msg("", "{city} {n} {h}").set_header("Seen", "yes")) catch e {}
+  })?
+  let client = conn()
+  let answer = client.request_msg(nats.msg("svc_echo", "abc").set_header("City", "Montreal"), 2_000)?
+  assert_eq(answer.text(), "Montreal 3 1")
+  assert_eq(answer.header_value("Seen") ?? "", "yes")
+  svc.add_endpoint("svc_bytes", fn(r: nats.Request) {
+    r.respond_bytes(r.data()) catch e {}
+  })?
+  assert_eq(client.request("svc_bytes", "raw", 2_000)?.text(), "raw")
+  svc.add_endpoint("svc_bad_error", fn(r: nats.Request) {
+    match r.error("", "") {
+      ok -> r.respond("accepted") catch e {}
+      err(e) -> r.respond(e.message) catch e2 {}
+    }
+  })?
+  assert_eq(client.request("svc_bad_error", "", 2_000)?.text(), "nats: a service error needs a code and a description")
+  svc.add_endpoint("svc_error_data", fn(r: nats.Request) {
+    r.error_with("503", "busy", "try later".to_bytes()) catch e {}
+  })?
+  let busy = client.request("svc_error_data", "", 2_000)?
+  assert_eq(busy.text(), "try later")
+  svc.stop()
+}
+
+fn test_refusals() -> ! {
+  let nc = conn()
+  for bad in ["", "a b", "a.b", "é"] {
+    match nats.add_service(nc, nats.service(bad, "1.0.0")) {
+      ok(_) -> panic("accepted service {bad}")
+      err(e) -> assert_eq(kind_of(e), "Invalid")
+    }
+  }
+  for bad in ["", "1", "1.0", "01.0.0", "1.0.0-", "1.0.0+", "a.b.c", "1.0.0-a..b"] {
+    match nats.add_service(nc, nats.service("ok", bad)) {
+      ok(_) -> panic("accepted version {bad}")
+      err(e) -> assert_eq(kind_of(e), "Invalid")
+    }
+  }
+  var q = nats.service("ok", "1.0.0")
+  q.queue_group = "a b"
+  match nats.add_service(nc, q) {
+    ok(_) -> panic("a queue group with a space")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  let svc = nats.add_service(nc, nats.service("svc_refuse", "1.0.0"))?
+  match svc.add_endpoint("a.b", fn(r: nats.Request) {}) {
+    ok -> panic("an endpoint name with a dot")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  var e = nats.endpoint("fine")
+  e.subject = "a b"
+  match svc.add_endpoint_with(e, fn(r: nats.Request) {}) {
+    ok -> panic("an endpoint subject with a space")
+    err(e2) -> assert_eq(kind_of(e2), "Invalid")
+  }
+  svc.stop()
+  // An endpoint added after stopping isn't served.
+  svc.add_endpoint("svc_late", fn(r: nats.Request) { r.respond("late") catch e2 {} })?
+  time.sleep(100)
+  assert_eq(svc.info().endpoints.len(), 0)
+}

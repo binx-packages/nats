@@ -1,0 +1,328 @@
+// The key-value store against a real NATS server. Run with ./test.sh.
+
+import nats
+
+// ---------------------------------------------------------------- helpers
+
+fn js() -> nats.JetStream {
+  let nc = nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+  nats.jetstream(nc)
+}
+
+fn bucket(j: nats.JetStream, name: String, history: Int) -> nats.KeyValue {
+  j.delete_key_value(name) catch e {}
+  var c = nats.key_value_config(name)
+  c.history = history
+  j.create_key_value(c) ?? panic("no bucket {name}")
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    _ -> "other"
+  }
+}
+
+fn must(e: nats.KvEntry?, what: String) -> nats.KvEntry! {
+  match e {
+    some(v) -> v
+    none -> return Failed(what)
+  }
+}
+
+// ---------------------------------------------------------------- values
+
+fn test_values_are_put_read_and_removed() -> ! {
+  let j = js()
+  let kv = bucket(j, "kv_cities", 5)
+  let r1 = kv.put("montreal", "Quebec")?
+  let r2 = kv.put_bytes("quebec.city", "Quebec".to_bytes())?
+  assert_eq(r2, r1 + 1)
+  let e = kv.get("montreal")?
+  assert_eq(e.text(), "Quebec")
+  assert_eq(e.key, "montreal")
+  assert_eq(e.bucket, "kv_cities")
+  assert_eq(e.revision, r1)
+  assert_eq(e.operation, "PUT")
+  assert_eq(e.created != "", true)
+  let r3 = kv.put("montreal", "QC")?
+  assert_eq(kv.get("montreal")?.text(), "QC")
+  assert_eq(kv.get_revision("montreal", r1)?.text(), "Quebec")
+  match kv.get_revision("montreal", r2) {
+    ok(_) -> return Failed("another key's revision")
+    err(e2) -> assert_eq(kind_of(e2), "NotFound")
+  }
+  match kv.get_revision("montreal", 999) {
+    ok(_) -> return Failed("a revision that isn't there")
+    err(e2) -> assert_eq(kind_of(e2), "NotFound")
+  }
+  kv.delete("montreal")?
+  match kv.get("montreal") {
+    ok(_) -> return Failed("removed, still read")
+    err(e2) -> assert_eq(kind_of(e2), "NotFound")
+  }
+  let h = kv.history("montreal")?
+  assert_eq(h.len(), 3)
+  assert_eq(h[0].text(), "Quebec")
+  assert_eq(h[1].revision, r3)
+  assert_eq(h[2].operation, "DEL")
+  match kv.get_revision("montreal", h[2].revision) {
+    ok(_) -> return Failed("read a marker")
+    err(e2) -> assert_eq(kind_of(e2), "NotFound")
+  }
+  kv.purge("quebec.city")?
+  let after = kv.history("quebec.city")?
+  assert_eq(after.len(), 1)
+  assert_eq(after[0].operation, "PURGE")
+  match kv.history("nowhere") {
+    ok(_) -> return Failed("history of a key that never was")
+    err(e2) -> assert_eq(kind_of(e2), "NotFound")
+  }
+  match kv.get("nowhere") {
+    ok(_) -> return Failed("read a key that never was")
+    err(e2) -> assert_eq(kind_of(e2), "NotFound")
+  }
+  j.delete_key_value("kv_cities")?
+}
+
+fn test_create_and_update_are_safe() -> ! {
+  let j = js()
+  let kv = bucket(j, "kv_safe", 1)
+  let r = kv.create("order-17", "new")?
+  match kv.create("order-17", "again") {
+    ok(_) -> return Failed("created twice")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  let r2 = kv.update("order-17", "paid", r)?
+  match kv.update("order-17", "shipped", r) {
+    ok(_) -> return Failed("updated from an old revision")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  match kv.delete_if("order-17", r) {
+    ok -> return Failed("removed from an old revision")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  kv.delete_if("order-17", r2)?
+  // Removed: create works again.
+  let r3 = kv.create("order-17", "again")?
+  assert_eq(kv.get("order-17")?.revision, r3)
+  j.delete_key_value("kv_safe")?
+}
+
+fn test_keys_are_checked() {
+  let j = js()
+  let kv = bucket(j, "kv_check", 1)
+  for bad in ["", ".a", "a.", "a..b", "a b", "a*", "a>", "é"] {
+    match kv.put(bad, "x") {
+      ok(_) -> panic("accepted {bad}")
+      err(e) -> assert_eq(kind_of(e), "Invalid")
+    }
+  }
+  for bad in ["", "a.b", "a b"] {
+    match j.key_value(bad) {
+      ok(_) -> panic("accepted bucket {bad}")
+      err(e) -> assert_eq(kind_of(e), "Invalid")
+    }
+  }
+  match j.key_value("kv_never_made") {
+    ok(_) -> panic("bound a bucket that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  var c = nats.key_value_config("kv_check")
+  c.history = 65
+  match j.create_key_value(c) {
+    ok(_) -> panic("65 values per key")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  j.delete_key_value("kv_check") catch e {}
+  match j.delete_key_value("kv_check") {
+    ok -> panic("removed twice")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+}
+
+// ---------------------------------------------------------------- listing
+
+fn test_keys_and_buckets_are_listed() -> ! {
+  let j = js()
+  let kv = bucket(j, "kv_list", 3)
+  let _a = kv.put("ca.montreal", "1")?
+  let _b = kv.put("ca.quebec", "2")?
+  let _c = kv.put("us.boston", "3")?
+  let _d = kv.put("ca.montreal", "4")?
+  kv.delete("us.boston")?
+  // In the order of their last change.
+  assert_eq(kv.keys()?.join(","), "ca.quebec,ca.montreal")
+  assert_eq(kv.keys_matching(["ca.*"])?.join(","), "ca.quebec,ca.montreal")
+  assert_eq(kv.keys_matching(["us.>"])?.len(), 0)
+  assert_eq(j.key_value_names()?.join(",").contains("kv_list"), true)
+  var found = false
+  for st in j.key_value_statuses()? {
+    if st.bucket == "kv_list" {
+      found = true
+      assert_eq(st.history, 3)
+      assert_eq(st.values, 5)
+    }
+  }
+  assert_eq(found, true)
+  let st = kv.status()?
+  assert_eq(st.bucket, "kv_list")
+  assert_eq(st.storage, "file")
+  assert_eq(st.compressed, false)
+  // An empty bucket has no keys.
+  let empty = bucket(j, "kv_empty", 1)
+  assert_eq(empty.keys()?.len(), 0)
+  j.delete_key_value("kv_list")?
+  j.delete_key_value("kv_empty")?
+}
+
+fn test_bucket_settings() -> ! {
+  let j = js()
+  j.delete_key_value("kv_settings") catch e {}
+  var c = nats.key_value_config("kv_settings")
+  c.description = "Sessions in Laval"
+  c.ttl_ms = 60_000
+  c.max_value_size = 1024
+  c.storage = "memory"
+  c.compression = true
+  c.metadata = {"owner": "laval"}
+  let kv = j.create_key_value(c)?
+  let st = kv.status()?
+  assert_eq(st.ttl_ms, 60_000)
+  assert_eq(st.storage, "memory")
+  assert_eq(st.compressed, true)
+  assert_eq(st.metadata["owner"] ?? "", "laval")
+  var big = "x"
+  while big.len() < 2_000 {
+    big = big + big
+  }
+  match kv.put("big", big) {
+    ok(_) -> return Failed("a value bigger than the bucket allows")
+    err(e) -> assert_eq(e.message.contains("maximum"), true)
+  }
+  c.history = 4
+  let _u = j.update_key_value(c)?
+  assert_eq(kv.status()?.history, 4)
+  let again = j.create_or_update_key_value(c)?
+  assert_eq(again.bucket, "kv_settings")
+  let bound = j.key_value("kv_settings")?
+  assert_eq(bound.stream, "KV_kv_settings")
+  j.delete_key_value("kv_settings")?
+}
+
+fn test_old_markers_are_purged() -> ! {
+  let j = js()
+  let kv = bucket(j, "kv_markers", 5)
+  let _a = kv.put("a", "1")?
+  let _b = kv.put("b", "1")?
+  let _b2 = kv.put("b", "2")?
+  kv.delete("a")?
+  kv.delete("b")?
+  // Recent markers stay, their history goes.
+  kv.purge_deletes(60_000)?
+  assert_eq(kv.history("b")?.len(), 1)
+  // Older than nothing: everything goes.
+  kv.purge_deletes(0)?
+  match kv.history("b") {
+    ok(_) -> return Failed("markers left")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  j.delete_key_value("kv_markers")?
+}
+
+// ---------------------------------------------------------------- watching
+
+fn test_a_watch_sees_values_then_changes() -> ! {
+  let j = js()
+  let kv = bucket(j, "kv_watch", 5)
+  let _a = kv.put("ca.montreal", "1")?
+  let _b = kv.put("ca.quebec", "2")?
+  let w = kv.watch("ca.*")?
+  let first = must(w.next_within(5_000), "no first value")?
+  assert_eq(first.key, "ca.montreal")
+  let second = must(w.next_within(5_000), "no second value")?
+  assert_eq(second.key, "ca.quebec")
+  assert_eq(w.ready.receive_within(5_000) ?? false, true)
+  let _c = kv.put("ca.laval", "3")?
+  let _u = kv.put("us.boston", "not watched")?
+  kv.delete("ca.montreal")?
+  let third = must(w.next_within(5_000), "no change")?
+  assert_eq(third.key, "ca.laval")
+  assert_eq(third.text(), "3")
+  let gone = must(w.next_within(5_000), "no marker")?
+  assert_eq(gone.operation, "DEL")
+  w.stop()
+  assert_eq((w.next_within(2_000) ?? nats.KvEntry("", "stopped", "".to_bytes(), 0, "", 0, "")).key, "stopped")
+  j.delete_key_value("kv_watch")?
+}
+
+fn test_watch_options() -> ! {
+  let j = js()
+  let kv = bucket(j, "kv_wopts", 5)
+  let r1 = kv.put("k", "1")?
+  let _r2 = kv.put("k", "2")?
+  kv.delete("gone") catch e {}
+  let _g = kv.put("gone", "x")?
+  kv.delete("gone")?
+  // Everything each key kept.
+  var o = nats.watch_options()
+  o.include_history = true
+  o.ignore_deletes = true
+  let w = kv.watch_with(">", o)?
+  var seen: List[String] = []
+  while true {
+    match w.ready.receive_within(50) {
+      some(_) -> break
+      none -> {}
+    }
+    match w.next_within(50) {
+      some(e) -> seen.push("{e.key}={e.text()}")
+      none -> {}
+    }
+  }
+  while true {
+    match w.next_within(200) {
+      some(e) -> seen.push("{e.key}={e.text()}")
+      none -> break
+    }
+  }
+  assert_eq(seen.join(","), "k=1,k=2,gone=x")
+  w.stop()
+  // Only what changes from now on; an empty start is ready at once.
+  var u = nats.watch_options()
+  u.updates_only = true
+  let w2 = kv.watch_with(">", u)?
+  assert_eq(w2.ready.receive_within(5_000) ?? false, true)
+  let _n = kv.put("k", "3")?
+  assert_eq(must(w2.next_within(5_000), "no update")?.text(), "3")
+  w2.stop()
+  // From a revision on, keys only.
+  var r = nats.watch_options()
+  r.resume_from = r1
+  r.meta_only = true
+  let w3 = kv.watch_with("k", r)?
+  let e = must(w3.next_within(5_000), "nothing from the revision")?
+  assert_eq(e.revision, r1)
+  assert_eq(e.value.len(), 0)
+  w3.stop()
+  let all = kv.watch_all()?
+  let _first = must(all.next_within(5_000), "nothing watched")?
+  all.stop()
+  match kv.watch("a b") {
+    ok(_) -> return Failed("watched a bad pattern")
+    err(e2) -> assert_eq(kind_of(e2), "Invalid")
+  }
+  j.delete_key_value("kv_wopts")?
+}
+
+fn test_watching_a_bucket_that_went_fails() -> ! {
+  let j = js()
+  let kv = bucket(j, "kv_wgone", 1)
+  j.delete_key_value("kv_wgone")?
+  match kv.watch_all() {
+    ok(_) -> return Failed("watched a removed bucket")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+}

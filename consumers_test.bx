@@ -1,0 +1,127 @@
+// Ordered and push consumers against a real NATS server. Run with ./test.sh.
+
+import nats
+import time
+
+fn js() -> nats.JetStream {
+  nats.jetstream(nats.connect("nats://localhost:54222") ?? panic("no server: run ./test.sh"))
+}
+
+fn fresh(j: nats.JetStream, name: String, subjects: List[String]) -> ! {
+  j.delete_stream(name) catch e {}
+  let _s = j.add_stream(nats.stream(name, subjects))?
+}
+
+fn texts(o: nats.Ordered, n: Int) -> String {
+  var out: List[String] = []
+  for i in 0..n {
+    out.push((o.next_within(2_000) ?? nats.msg("", "missing")).text())
+  }
+  out.join(",")
+}
+
+// ================================================================ ordered
+
+fn test_an_ordered_consumer_reads_everything_in_order() -> ! {
+  let j = js()
+  fresh(j, "ORD_CITIES", ["ord.>"])?
+  for city in ["montreal", "quebec", "laval", "gatineau"] {
+    let _a = j.publish("ord.{city}", city)?
+  }
+  let all = j.ordered_consumer("ORD_CITIES", nats.ordered())?
+  assert_eq(texts(all, 4), "montreal,quebec,laval,gatineau")
+  assert_eq(all.ready.receive_within(2_000) ?? false, true)
+  // New messages keep coming.
+  let _b = j.publish("ord.sherbrooke", "sherbrooke")?
+  assert_eq(texts(all, 1), "sherbrooke")
+  all.stop()
+  assert_eq(all.ended.receive_within(2_000) ?? "", "stopped")
+  assert_eq((all.next() ?? nats.msg("", "ended")).text(), "ended")
+
+  // Filtered, from a sequence, headers only.
+  var o = nats.ordered()
+  o.filter_subjects = ["ord.laval", "ord.gatineau"]
+  let some_of = j.ordered_consumer("ORD_CITIES", o)?
+  assert_eq(texts(some_of, 2), "laval,gatineau")
+  some_of.stop()
+  var from = nats.ordered()
+  from.deliver_policy = "by_start_sequence"
+  from.opt_start_seq = 4
+  from.headers_only = true
+  let tail = j.ordered_consumer("ORD_CITIES", from)?
+  let m = tail.next_within(2_000) ?? nats.msg("", "missing")
+  assert_eq(m.subject, "ord.gatineau")
+  assert_eq(m.text(), "")
+  assert_eq(m.header_value("Nats-Msg-Size") ?? "", "8")
+  tail.stop()
+  j.delete_stream("ORD_CITIES")?
+}
+
+fn test_an_ordered_consumer_ends_with_its_stream() -> ! {
+  let j = js()
+  fresh(j, "ORD_GONE", ["ordgone.>"])?
+  let o = j.ordered_consumer("ORD_GONE", nats.ordered())?
+  assert_eq(o.ready.receive_within(2_000) ?? false, true)
+  j.delete_stream("ORD_GONE")?
+  assert_eq(o.ended.receive_within(10_000) ?? "", "nats: the stream ORD_GONE is gone")
+  match j.ordered_consumer("NO_SUCH_STREAM", nats.ordered()) {
+    ok(_) -> return Failed("an ordered consumer on no stream")
+    err(e) -> assert_eq(e.message.contains("stream not found"), true)
+  }
+  match j.ordered_consumer("bad name", nats.ordered()) {
+    ok(_) -> return Failed("a bad stream name")
+    err(e) -> assert_eq(e.message != "", true)
+  }
+}
+
+// ================================================================ push
+
+fn test_a_push_consumer_with_flow_control_and_heartbeats() -> ! {
+  let j = js()
+  fresh(j, "PUSH_ORDERS", ["push.>"])?
+  var c = nats.consumer("shipping")
+  c.deliver_subject = "deliver.shipping"
+  c.deliver_group = "shippers"
+  c.flow_control = true
+  c.idle_heartbeat_ms = 300
+  let _c = j.add_consumer("PUSH_ORDERS", c)?
+  // Many messages, so flow control asks for answers.
+  var big = "x"
+  while big.len() < 64_000 {
+    big = big + big
+  }
+  for i in 0..40 {
+    let _a = j.publish("push.order", "{i}:{big}")?
+  }
+  let p = j.push_consume("PUSH_ORDERS", "shipping")?
+  for i in 0..40 {
+    let m = p.next_within(5_000) ?? nats.msg("", "missing")
+    assert_eq(m.text().starts_with("{i}:"), true)
+    m.ack()?
+  }
+  // Heartbeats come while nothing else does: no alert.
+  time.sleep(1_000)
+  assert_eq((p.alerts.receive_within(0) ?? "none"), "none")
+  // The consumer goes: its heartbeats stop.
+  j.delete_consumer("PUSH_ORDERS", "shipping")?
+  assert_eq((p.alerts.receive_within(3_000) ?? "").starts_with("nats: no heartbeat from the consumer in 600 ms"), true)
+  p.stop()
+  assert_eq((p.ended.receive_within(2_000) ?? "") != "", true)
+  assert_eq((p.next() ?? nats.msg("", "ended")).text(), "ended")
+  j.delete_stream("PUSH_ORDERS")?
+}
+
+fn test_push_needs_a_push_consumer() -> ! {
+  let j = js()
+  fresh(j, "PUSH_PULL", ["pushpull.>"])?
+  let _c = j.add_consumer("PUSH_PULL", nats.consumer("puller"))?
+  match j.push_consume("PUSH_PULL", "puller") {
+    ok(_) -> return Failed("pushed from a pull consumer")
+    err(e) -> assert_eq(e.message, "nats: puller is a pull consumer: use fetch or consume")
+  }
+  match j.push_consume("PUSH_PULL", "nobody") {
+    ok(_) -> return Failed("pushed from no consumer")
+    err(e) -> assert_eq(e.message.contains("consumer not found"), true)
+  }
+  j.delete_stream("PUSH_PULL")?
+}

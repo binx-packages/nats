@@ -1,0 +1,6451 @@
+/*
+  nats: a NATS client, written in BinX.
+
+    import nats
+
+    let nc = nats.connect("nats://localhost:4222")?
+    let sub = nc.subscribe("orders.>")?
+    nc.publish("orders.montreal", "a new order")?
+    match sub.next_within(1_000)? {
+      some(m) -> print("{m.subject}: {m.text()}")
+      none -> print("nothing")
+    }
+    nc.close()
+
+  One connection is shared by every process of a program: a process owns
+  the socket, and each subscription delivers through a process of its
+  own, so one that stops reading slows nobody else down.
+*/
+
+import base64
+import crypto
+import fs
+import json
+import math
+import net
+import process
+import time
+import tls
+
+// ================================================================ connecting
+
+/*
+  Connects to NATS. The address is one server or several, separated by
+  commas, then settings after `?`:
+
+    nats://localhost:4222
+    nats://ana:s3cret@nats1.montreal.example,nats://nats2.montreal.example?name=orders
+    tls://nats.montreal.example?cacertfile=ca.pem
+    nats://my-token@localhost
+
+  nats:// connects in plain text unless the server asks for TLS; tls://
+  always uses TLS (certificates always checked). The port is 4222 unless
+  given. ws:// and wss:// connect over WebSocket (through proxies and
+  load balancers that only let HTTP through), with the path given (/ when
+  none); their ports are 80 and 443 unless given. WebSocket addresses and
+  the others can't be mixed. A user and password, or a token, go before the host. Settings:
+
+    name                  shown in the server's monitoring
+    token                 a token to log in with
+    no_echo               true: don't receive what this connection publishes
+    verbose               true: the server acknowledges every message (+OK)
+    pedantic              true: the server checks every message strictly
+    ping_interval         ms between pings that check the connection (120000)
+    max_pings_out         pings without an answer before the connection is
+                          taken as lost (2)
+    connect_timeout       ms to connect to one server (2000)
+    timeout               ms flush and other calls wait for the server (10000)
+    reconnect             false: don't reconnect when the connection is lost (true)
+    max_reconnects        tries per server before giving up on it (60; -1: never)
+    reconnect_wait        ms between tries of the same server (2000)
+    reconnect_jitter      up to this many ms more, at random (100; 1000 with TLS)
+    reconnect_buffer      bytes of publishes kept while reconnecting (8388608; 0: none)
+    retry_on_failed_connect   true: keep trying if no server answers at first
+    no_randomize          true: try the servers in the order given
+    ignore_discovered     true: don't use the servers the cluster announces
+    drain_timeout         ms `drain` waits for subscriptions to finish (30000)
+    inbox_prefix          the start of reply subjects (_INBOX)
+    pending_msgs          a subscription's messages not yet read before it
+                          drops new ones (524288)
+    pending_bytes         the same, in bytes (67108864)
+    cacertfile            the certificate authorities to trust (TLS)
+    certfile, keyfile     a client certificate and its key (TLS)
+    tls_first             true: TLS before anything else (servers with
+                          handshake_first)
+*/
+fn connect(url: String) -> Conn! {
+  open(parse_url(url)?)
+}
+
+type Server {
+  host: String
+  port: Int
+  secure: Bool
+  // Over WebSocket, at this path.
+  web: Bool
+  path: String
+  // Announced by the cluster rather than given.
+  discovered: Bool
+  // Tries since it last worked.
+  tries: Int
+  last_try: Int
+}
+
+// What an address says.
+type Config {
+  servers: List[Server]
+  user: String
+  #[Sensitive]
+  password: String
+  #[Sensitive]
+  token: String
+  name: String
+  echo: Bool
+  verbose: Bool
+  pedantic: Bool
+  ping_interval: Int
+  max_pings_out: Int
+  connect_timeout: Int
+  timeout: Int
+  reconnect: Bool
+  max_reconnects: Int
+  reconnect_wait: Int
+  reconnect_jitter: Int
+  reconnect_jitter_tls: Int
+  reconnect_buffer: Int
+  retry_on_failed_connect: Bool
+  randomize: Bool
+  use_discovered: Bool
+  drain_timeout: Int
+  inbox_prefix: String
+  pending_msgs: Int
+  pending_bytes: Int
+  ca: String
+  cert: String
+  key: String
+  tls_first: Bool
+}
+
+private fn defaults() -> Config {
+  Config([], "", "", "", "", true, false, false, 120_000, 2, 2_000, 10_000, true, 60, 2_000, 100, 1_000, 8_388_608, false, true, true, 30_000, "_INBOX", 524_288, 67_108_864, "", "", "", false)
+}
+
+private fn parse_url(url: String) -> Config! {
+  var cfg = defaults()
+  var rest = url.trim()
+  var query = ""
+  let q = rest.find("?") ?? -1
+  if q >= 0 {
+    query = rest.slice(q + 1, rest.len())
+    rest = rest.slice(0, q)
+  }
+
+  for part in rest.split(",") {
+    let one = part.trim()
+    if one == "" {
+      continue
+    }
+    var s = one
+    var secure = false
+    var web = false
+    var port = 4222
+    if s.starts_with("tls://") {
+      secure = true
+      s = s.slice(6, s.len())
+    } else if s.starts_with("nats://") {
+      s = s.slice(7, s.len())
+    } else if s.starts_with("wss://") {
+      secure = true
+      web = true
+      port = 443
+      s = s.slice(6, s.len())
+    } else if s.starts_with("ws://") {
+      web = true
+      port = 80
+      s = s.slice(5, s.len())
+    } else {
+      return Invalid("nats: an address starts with nats://, tls://, ws:// or wss://, got {visible(one)}")
+    }
+    if cfg.servers.len() > 0 and cfg.servers[0].web != web {
+      return Invalid("nats: WebSocket addresses (ws://, wss://) and the others can't be mixed")
+    }
+    // A path means nothing to NATS, but WebSocket asks for one.
+    var path = "/"
+    let slash = s.find("/") ?? -1
+    if slash >= 0 {
+      path = s.slice(slash, s.len())
+      s = s.slice(0, slash)
+    }
+    let at = last_index(s, "@") ?? -1
+    if at >= 0 {
+      let who = s.slice(0, at)
+      s = s.slice(at + 1, s.len())
+      let colon = who.find(":") ?? -1
+      if colon >= 0 {
+        cfg.user = decode(who.slice(0, colon))?
+        cfg.password = decode(who.slice(colon + 1, who.len()))?
+      } else {
+        cfg.token = decode(who)?
+      }
+    }
+    let hp = host_port(s, visible(one), port)?
+    cfg.servers.push(Server(hp.host, hp.port, secure, web, path, false, 0, 0))
+  }
+  if cfg.servers.len() == 0 {
+    return Invalid("nats: no server in the address")
+  }
+
+  for pair in query.split("&") {
+    if pair == "" {
+      continue
+    }
+    let eq = pair.find("=") ?? pair.len()
+    let name = pair.slice(0, eq)
+    let value = decode(if eq < pair.len() { pair.slice(eq + 1, pair.len()) } else { "" })?
+    match name {
+      "name" -> cfg.name = value
+      "token" -> cfg.token = value
+      "no_echo" -> cfg.echo = not flag(name, value)?
+      "verbose" -> cfg.verbose = flag(name, value)?
+      "pedantic" -> cfg.pedantic = flag(name, value)?
+      "ping_interval" -> cfg.ping_interval = number(name, value, 1, 86_400_000)?
+      "max_pings_out" -> cfg.max_pings_out = number(name, value, 1, 1_000)?
+      "connect_timeout" -> cfg.connect_timeout = number(name, value, 1, 3_600_000)?
+      "timeout" -> cfg.timeout = number(name, value, 1, 3_600_000)?
+      "reconnect" -> cfg.reconnect = flag(name, value)?
+      "max_reconnects" -> cfg.max_reconnects = number(name, value, -1, 1_000_000)?
+      "reconnect_wait" -> cfg.reconnect_wait = number(name, value, 0, 3_600_000)?
+      "reconnect_jitter" -> {
+        cfg.reconnect_jitter = number(name, value, 0, 3_600_000)?
+        cfg.reconnect_jitter_tls = cfg.reconnect_jitter
+      }
+      "reconnect_buffer" -> cfg.reconnect_buffer = number(name, value, 0, 1_073_741_824)?
+      "retry_on_failed_connect" -> cfg.retry_on_failed_connect = flag(name, value)?
+      "no_randomize" -> cfg.randomize = not flag(name, value)?
+      "ignore_discovered" -> cfg.use_discovered = not flag(name, value)?
+      "drain_timeout" -> cfg.drain_timeout = number(name, value, 1, 3_600_000)?
+      "inbox_prefix" -> {
+        if value == "" or value.contains(" ") or value.contains("*") or value.contains(">") or value.ends_with(".") {
+          return Invalid("nats: inbox_prefix is a subject without wildcards, got {value}")
+        }
+        cfg.inbox_prefix = value
+      }
+      "pending_msgs" -> cfg.pending_msgs = number(name, value, 1, 1_000_000_000)?
+      "pending_bytes" -> cfg.pending_bytes = number(name, value, 1, 1 << 40)?
+      "cacertfile" -> cfg.ca = value
+      "certfile" -> cfg.cert = value
+      "keyfile" -> cfg.key = value
+      "tls_first" -> cfg.tls_first = flag(name, value)?
+      _ -> return Invalid("nats: no setting named {name} (see the README for the list)")
+    }
+  }
+
+  if (cfg.cert == "") != (cfg.key == "") {
+    return Invalid("nats: a client certificate needs both certfile and keyfile")
+  }
+  if cfg.tls_first {
+    for i in 0..cfg.servers.len() {
+      var s = cfg.servers[i]
+      s.secure = true
+      cfg.servers[i] = s
+    }
+  }
+  cfg
+}
+
+type HostPort {
+  host: String
+  port: Int
+}
+
+private fn host_port(s: String, shown: String, default_port: Int) -> HostPort! {
+  var host = s
+  var port = default_port
+  // [::1]:4222
+  if host.starts_with("[") {
+    let end = host.find("]") ?? -1
+    if end < 0 {
+      return Invalid("nats: an IPv6 address needs its ], got {shown}")
+    }
+    let after = host.slice(end + 1, host.len())
+    host = host.slice(1, end)
+    if after.starts_with(":") {
+      port = number("port", after.slice(1, after.len()), 1, 65535)?
+    } else if after != "" {
+      return Invalid("nats: what follows the host isn't a port in {shown}")
+    }
+  } else {
+    let colon = last_index(host, ":") ?? -1
+    if colon >= 0 {
+      port = number("port", host.slice(colon + 1, host.len()), 1, 65535)?
+      host = host.slice(0, colon)
+    }
+  }
+  if host == "" {
+    return Invalid("nats: no host in {shown}")
+  }
+  HostPort(host, port)
+}
+
+// The address with its password and token hidden, for messages.
+private fn visible(url: String) -> String {
+  let at = last_index(url, "@") ?? -1
+  if at < 0 {
+    return url
+  }
+  let scheme = url.find("://") ?? -1
+  if scheme < 0 or scheme > at {
+    return "[hidden]@" + url.slice(at + 1, url.len())
+  }
+  url.slice(0, scheme + 3) + "[hidden]@" + url.slice(at + 1, url.len())
+}
+
+private fn flag(name: String, value: String) -> Bool! {
+  if value == "true" {
+    return true
+  }
+  if value == "false" {
+    return false
+  }
+  Invalid("nats: {name} is true or false, got {value}")
+}
+
+private fn number(name: String, value: String, low: Int, high: Int) -> Int! {
+  let n = value.to_int() ?? low - 1
+  if n < low or n > high {
+    return Invalid("nats: {name} is a number from {low} to {high}, got {value}")
+  }
+  n
+}
+
+// Where `c` (one character) last appears in `s`, or none.
+private fn last_index(s: String, c: String) -> Int? {
+  let want = c.byte(0)
+  var i = s.len() - 1
+  while i >= 0 {
+    if s.byte(i) == want {
+      return i
+    }
+    i -= 1
+  }
+  none
+}
+
+// A server's error text, without its quotes: 'Authorization Violation'.
+private fn unquote(text: String) -> String {
+  let t = text.trim()
+  if t.len() >= 2 and t.starts_with("'") and t.ends_with("'") {
+    return t.slice(1, t.len() - 1)
+  }
+  t
+}
+
+// %XX escapes, as in URLs.
+private fn decode(s: String) -> String! {
+  if not s.contains("%") {
+    return s
+  }
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+  while i < b.len() {
+    let c = b.byte(i)
+    if c == 37 {
+      if i + 2 >= b.len() {
+        return Invalid("nats: a % in the address isn't followed by two hex digits")
+      }
+      let h = hex_digit(b.byte(i + 1))
+      let l = hex_digit(b.byte(i + 2))
+      if h < 0 or l < 0 {
+        return Invalid("nats: a % in the address isn't followed by two hex digits")
+      }
+      out.push(h * 16 + l)
+      i += 3
+    } else {
+      out.push(c)
+      i += 1
+    }
+  }
+  match (Bytes.from_list(out) ?? "".to_bytes()).to_string() {
+    some(t) -> t
+    none -> Invalid("nats: the address isn't valid UTF-8 once decoded")
+  }
+}
+
+private fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  -1
+}
+
+// ================================================================ messages
+
+/*
+  A message: published with `nc.publish_msg(m)`, or received.
+
+    nats.msg("orders.new", json.encode(order))
+      .header("Nats-Msg-Id", "order-{order.id}")
+      .reply_to("orders.answers")
+*/
+type Msg {
+  subject: String
+  reply: String
+  data: Bytes
+  // Header names keep their case; a name can have several values.
+  headers: Map[String, List[String]]
+  // A status the server put in the header (503: no one listening), or 0.
+  status: Int
+  description: String
+  // Received messages: the connection, to answer with `respond`.
+  conn: Conn?
+
+  fn text(self) -> String {
+    self.data.to_string() ?? ""
+  }
+
+  // The first value of a header, or none.
+  fn header_value(self, name: String) -> String? {
+    match self.headers[name] {
+      some(values) -> {
+        if values.len() > 0 {
+          return values[0]
+        }
+        none
+      }
+      none -> none
+    }
+  }
+
+  // Adds a value to a header (a header can have several).
+  fn header(self, name: String, value: String) -> Msg {
+    var m = self
+    var values = m.headers[name] ?? []
+    values.push(value)
+    m.headers[name] = values
+    m
+  }
+
+  // Sets a header to one value, replacing what it had.
+  fn set_header(self, name: String, value: String) -> Msg {
+    var m = self
+    m.headers[name] = [value]
+    m
+  }
+
+  // Where answers go.
+  fn reply_to(self, subject: String) -> Msg {
+    var m = self
+    m.reply = subject
+    m
+  }
+
+  // Answers a request: publishes to its reply subject. Invalid if it
+  // has none (it wasn't a request).
+  fn respond(self, text: String) -> ! {
+    self.respond_bytes(text.to_bytes())
+  }
+
+  fn respond_bytes(self, data: Bytes) -> ! {
+    if self.reply == "" {
+      return Invalid("nats: this message has no reply subject: it wasn't a request")
+    }
+    match self.conn {
+      some(c) -> c.publish_bytes(self.reply, data)
+      none -> Invalid("nats: only a received message can be answered")
+    }
+  }
+
+  fn respond_msg(self, m: Msg) -> ! {
+    if self.reply == "" {
+      return Invalid("nats: this message has no reply subject: it wasn't a request")
+    }
+    match self.conn {
+      some(c) -> {
+        var out = m
+        out.subject = self.reply
+        c.publish_msg(out)
+      }
+      none -> Invalid("nats: only a received message can be answered")
+    }
+  }
+
+  // ---------------------------------------------- publishing to JetStream
+
+  // An id: the stream stores it once, even if it's published again within
+  // its duplicate window (after a lost acknowledgement, say).
+  fn with_msg_id(self, id: String) -> Msg {
+    self.set_header("Nats-Msg-Id", id)
+  }
+
+  // Refused unless the subject is stored by this stream.
+  fn expect_stream(self, name: String) -> Msg {
+    self.set_header("Nats-Expected-Stream", name)
+  }
+
+  // Refused (Conflict) unless the stream's last message has this sequence:
+  // nobody wrote in between.
+  fn expect_last_seq(self, seq: Int) -> Msg {
+    self.set_header("Nats-Expected-Last-Sequence", "{seq}")
+  }
+
+  // The same, for the last message on this subject (0: there is none).
+  fn expect_last_subject_seq(self, seq: Int) -> Msg {
+    self.set_header("Nats-Expected-Last-Subject-Sequence", "{seq}")
+  }
+
+  // The same, for the last message on the subjects matching `filter`.
+  fn expect_last_subject_seq_on(self, filter: String, seq: Int) -> Msg {
+    self.set_header("Nats-Expected-Last-Subject-Sequence", "{seq}").set_header("Nats-Expected-Last-Subject-Sequence-Subject", filter)
+  }
+
+  // Refused unless the stream's last message had this id.
+  fn expect_last_msg_id(self, id: String) -> Msg {
+    self.set_header("Nats-Expected-Last-Msg-Id", id)
+  }
+
+  // Removed after this long (whole seconds; the stream must allow_msg_ttl).
+  fn with_ttl_ms(self, ms: Int) -> Msg {
+    self.set_header("Nats-TTL", "{(ms + 999) / 1000}s")
+  }
+
+  // Kept until removed by hand, whatever the stream's max_age.
+  fn with_ttl_never(self) -> Msg {
+    self.set_header("Nats-TTL", "never")
+  }
+
+  // Replaces what the stream has: "sub" on this subject, "all" everything
+  // (the stream must allow_rollup).
+  fn with_rollup(self, what: String) -> Msg {
+    self.set_header("Nats-Rollup", what)
+  }
+
+  // ---------------------------------------------- acknowledging (JetStream)
+
+  // Done with it: the consumer won't send it again.
+  fn ack(self) -> ! {
+    self.ack_with("+ACK")
+  }
+
+  // The same, waiting until the server has recorded it.
+  fn ack_sync(self) -> ! {
+    let c = self.ack_conn()?
+    let _r = c.request(self.reply, "+ACK", 5_000)?
+  }
+
+  // Not done: send it again (now, or after `ms`).
+  fn nak(self) -> ! {
+    self.ack_with("-NAK")
+  }
+
+  fn nak_after(self, ms: Int) -> ! {
+    self.ack_with("-NAK \{\"delay\": {ns(ms)}}")
+  }
+
+  // Still working on it: restarts the time the consumer waits for an ack.
+  fn in_progress(self) -> ! {
+    self.ack_with("+WPI")
+  }
+
+  // Never send it again, even if it wasn't processed.
+  fn term(self) -> ! {
+    self.ack_with("+TERM")
+  }
+
+  fn term_because(self, reason: String) -> ! {
+    self.ack_with("+TERM {reason}")
+  }
+
+  // Where this message is in its stream and its consumer.
+  fn metadata(self) -> MsgMeta! {
+    meta_of(self.reply)
+  }
+
+  private fn ack_with(self, what: String) -> ! {
+    let c = self.ack_conn()?
+    c.publish(self.reply, what)
+  }
+
+  private fn ack_conn(self) -> Conn! {
+    if not self.reply.starts_with("$JS.ACK.") {
+      return Invalid("nats: only a message from a JetStream consumer can be acknowledged")
+    }
+    match self.conn {
+      some(c) -> c
+      none -> return Invalid("nats: only a received message can be acknowledged")
+    }
+  }
+}
+
+// Where a consumer's message is.
+type MsgMeta {
+  stream: String
+  consumer: String
+  // How many times it was sent (1 the first time).
+  delivered: Int
+  stream_seq: Int
+  consumer_seq: Int
+  // When it was stored, in nanoseconds since 1970.
+  timestamp_ns: Int
+  // Messages left for the consumer after this one.
+  pending: Int
+  domain: String
+}
+
+// $JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>
+// or, newer, $JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<...>.<random>
+private fn meta_of(reply: String) -> MsgMeta! {
+  let t = reply.split(".")
+  if t.len() < 9 or t[0] != "$JS" or t[1] != "ACK" {
+    return Invalid("nats: not a JetStream message (its reply subject has no metadata)")
+  }
+  var at = 2
+  var domain = ""
+  if t.len() >= 12 {
+    domain = if t[2] == "_" { "" } else { t[2] }
+    at = 4
+  }
+  let n = fn(i: Int) => t[at + i].to_int() ?? -1
+  if n(2) < 0 or n(3) < 0 or n(4) < 0 or n(5) < 0 or n(6) < 0 {
+    return Invalid("nats: a JetStream reply subject with numbers that aren't: {visible_subject(reply)}")
+  }
+  MsgMeta(t[at], t[at + 1], n(2), n(3), n(4), n(5), n(6), domain)
+}
+
+fn msg(subject: String, text: String) -> Msg {
+  Msg(subject, "", text.to_bytes(), {}, 0, "", none)
+}
+
+fn msg_bytes(subject: String, data: Bytes) -> Msg {
+  Msg(subject, "", data, {}, 0, "", none)
+}
+
+// ================================================================ events
+
+enum Event {
+  // The connection was lost; reconnecting (if allowed).
+  Disconnected(reason: String)
+  // Connected again, to this server.
+  Reconnected(server: String)
+  // The cluster announced servers to use: their addresses.
+  Discovered(servers: List[String])
+  // The server is shutting down soon (lame duck mode): the connection
+  // moves to another before it does.
+  LameDuck
+  // Something the server refused after the fact (a publish to a subject
+  // the user may not use: "Permissions Violation for Publish to ...").
+  ServerError(text: String)
+  // A subscription that wasn't read fast enough dropped messages.
+  SlowConsumer(subject: String)
+  // The connection ended; "closed" if the program closed it.
+  Closed(reason: String)
+}
+
+// Counters since the connection opened.
+type Stats {
+  in_msgs: Int
+  out_msgs: Int
+  in_bytes: Int
+  out_bytes: Int
+  reconnects: Int
+}
+
+// What the server says about itself (its INFO).
+type Info {
+  server_id: String
+  server_name: String?
+  version: String
+  proto: Int?
+  host: String?
+  port: Int?
+  max_payload: Int
+  headers: Bool?
+  auth_required: Bool?
+  tls_required: Bool?
+  tls_available: Bool?
+  jetstream: Bool?
+  cluster: String?
+  domain: String?
+  connect_urls: List[String]?
+  ldm: Bool?
+  client_id: Int?
+  client_ip: String?
+  nonce: String?
+}
+
+// ================================================================ the connection
+
+type Conn {
+  box: Channel[Cmd]
+  // What the first server said: checks before sending use it, and the
+  // connection's process checks again with the server it's on.
+  first: Info
+  inbox_prefix: String
+  timeout_ms: Int
+  tracer: Tracer?
+
+  // ------------------------------------------------ publishing
+
+  /*
+    Publishes `text` to `subject`. It's on its way when this returns
+    (written in batches); `flush` waits until the server has everything
+    sent before it. Invalid if the message is bigger than the server
+    takes (its max_payload, 1 MB by default).
+  */
+  fn publish(self, subject: String, text: String) -> ! {
+    self.publish_msg(Msg(subject, "", text.to_bytes(), {}, 0, "", none))
+  }
+
+  fn publish_bytes(self, subject: String, data: Bytes) -> ! {
+    self.publish_msg(Msg(subject, "", data, {}, 0, "", none))
+  }
+
+  // A message with headers or a reply subject.
+  fn publish_msg(self, m: Msg) -> ! {
+    check_subject(m.subject, false)?
+    if m.reply != "" {
+      check_subject(m.reply, false)?
+    }
+    let token = trace_start(self, "publish", m.subject)
+    let frame = pub_frame(m, self.first)?
+    let reply: Channel[Bool!] = channel()
+    self.box.send(Pub(frame, m.data.len(), reply))
+    let _ = wait_bool(self, reply) catch e {
+      trace_end(self, token, e.message)
+      return e
+    }
+    trace_end(self, token, "")
+  }
+
+  // Waits until the server has received everything published before.
+  fn flush(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.box.send(Flush(reply))
+    let _ = wait_bool(self, reply)?
+  }
+
+  // The time a round trip to the server takes, in ms.
+  fn rtt(self) -> Int! {
+    let started = time.now_ms()
+    self.flush()?
+    time.now_ms() - started
+  }
+
+  // ------------------------------------------------ requests
+
+  /*
+    Publishes a request and waits at most `ms` for the first answer.
+    Unavailable with the field `no_responders` at once when no one
+    listens on the subject; Unavailable with the field `timeout` when no
+    answer came in time.
+  */
+  fn request(self, subject: String, text: String, ms: Int) -> Msg! {
+    self.request_msg(Msg(subject, "", text.to_bytes(), {}, 0, "", none), ms)
+  }
+
+  fn request_bytes(self, subject: String, data: Bytes, ms: Int) -> Msg! {
+    self.request_msg(Msg(subject, "", data, {}, 0, "", none), ms)
+  }
+
+  fn request_msg(self, m: Msg, ms: Int) -> Msg! {
+    check_subject(m.subject, false)?
+    if ms <= 0 {
+      return Invalid("nats: a request waits at least 1 ms, got {ms}")
+    }
+    let token = trace_start(self, "request", m.subject)
+    let reply: Channel[Msg!] = channel()
+    let sent: Channel[String!] = channel()
+    self.box.send(Ask(m, reply, sent))
+    let id = wait_string(self, sent) catch e {
+      trace_end(self, token, e.message)
+      return e
+    }
+    match reply.receive_within(ms) {
+      some(answer) -> {
+        let a = answer catch e {
+          trace_end(self, token, e.message)
+          return e
+        }
+        var out = a
+        out.conn = self
+        trace_end(self, token, "")
+        out
+      }
+      none -> {
+        self.box.send(Forget(id))
+        trace_end(self, token, "timeout")
+        return as_error("Unavailable", "nats: no answer to the request on {m.subject} in {ms} ms", {"timeout": "yes"})
+      }
+    }
+  }
+
+  // A subject no one else uses, for answers: "_INBOX." and 22 random characters.
+  fn new_inbox(self) -> String {
+    "{self.inbox_prefix}.{nuid()}"
+  }
+
+  // ------------------------------------------------ subscribing
+
+  // Messages on `subject` (`*` matches one token, `>` the rest).
+  fn subscribe(self, subject: String) -> Sub! {
+    self.queue_subscribe(subject, "")
+  }
+
+  /*
+    Messages on `subject`, shared with the other subscribers of the same
+    queue group: each message goes to one of them (workers sharing the
+    load).
+  */
+  fn queue_subscribe(self, subject: String, queue: String) -> Sub! {
+    check_subject(subject, true)?
+    if queue != "" {
+      check_token("queue group", queue)?
+    }
+    let inbox: Channel[Item] = channel()
+    let out: Channel[Msg] = channel(1)
+    let ended: Channel[String] = channel()
+    let reply: Channel[Int!] = channel()
+    let relay = spawn deliver(inbox, out, ended, self)
+    self.box.send(Subscribe(subject, queue, inbox, reply))
+    let sid = wait_int(self, reply) catch e {
+      relay.stop()
+      return e
+    }
+    spawn watch_relay(relay, self.box, sid)
+    Sub(sid, subject, queue, out, ended, self)
+  }
+
+  // ------------------------------------------------ the connection itself
+
+  // Connection events: disconnected, reconnected, closed, servers
+  // discovered, lame duck mode, server errors, slow consumers.
+  fn events(self) -> Channel[Event] {
+    let out: Channel[Event] = channel()
+    self.box.send(Listen(out))
+    out
+  }
+
+  // A copy whose calls wait at most `ms` for the server (0: as long as it takes).
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.timeout_ms = ms
+    c
+  }
+
+  // A copy that reports each operation to a tracer (see `Tracer`).
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  // "connected", "reconnecting", "draining" or "closed".
+  fn status(self) -> String {
+    let reply: Channel[String] = channel()
+    self.box.send(Status(reply))
+    reply.receive_within(5_000) ?? "closed"
+  }
+
+  fn is_connected(self) -> Bool {
+    self.status() == "connected"
+  }
+
+  fn is_closed(self) -> Bool {
+    self.status() == "closed"
+  }
+
+  fn stats(self) -> Stats {
+    let reply: Channel[Stats] = channel()
+    self.box.send(Counts(reply))
+    reply.receive_within(5_000) ?? Stats(0, 0, 0, 0, 0)
+  }
+
+  // The server connected to now ("nats://host:port"), or "" while down.
+  fn connected_url(self) -> String {
+    let reply: Channel[String] = channel()
+    self.box.send(Where(reply))
+    reply.receive_within(5_000) ?? ""
+  }
+
+  // The servers known: given, and announced by the cluster.
+  fn servers(self) -> List[String] {
+    let reply: Channel[List[String]] = channel()
+    self.box.send(Known(reply))
+    reply.receive_within(5_000) ?? []
+  }
+
+  // What the server connected to says about itself (its INFO): after a
+  // reconnect, the new server's.
+  fn info(self) -> Info {
+    let reply: Channel[Info] = channel()
+    self.box.send(About(reply))
+    reply.receive_within(5_000) ?? self.first
+  }
+
+  // The largest message the server takes, in bytes.
+  fn max_payload(self) -> Int {
+    self.info().max_payload
+  }
+
+  /*
+    Stops every subscription without losing a message: the server stops
+    sending, what it sent comes through, and the subscriptions end once
+    read. Then publishes still on their way are sent, and the connection
+    closes. Waits at most drain_timeout.
+  */
+  fn drain(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.box.send(Drain(reply))
+    let _ = reply.receive() ?? true
+  }
+
+  // Closes the connection: what was published is sent first, then
+  // subscriptions end. Closing twice does nothing.
+  fn close(self) {
+    let reply: Channel[Bool!] = channel()
+    self.box.send(Shut(reply))
+    let _ = reply.receive_within(10_000)
+  }
+}
+
+// ================================================================ subscriptions
+
+/*
+  A subscription. Its messages come through its own process: if your
+  code stops reading them, only this subscription fills up (and drops
+  new ones past its pending limits, saying so with a SlowConsumer
+  event), while the connection and everything else carry on.
+*/
+type Sub {
+  sid: Int
+  subject: String
+  queue: String
+  messages: Channel[Msg]
+  ended: Channel[String]
+  conn: Conn
+
+  // The next message; none once the subscription has ended.
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  // The next message within `ms`, or none. Unavailable once the
+  // subscription has ended, with why.
+  fn next_within(self, ms: Int) -> Msg?! {
+    match self.messages.receive_within(ms) {
+      some(m) -> return m
+      none -> {}
+    }
+    match self.ended.receive_within(0) {
+      some(why) -> {
+        self.ended.send(why)
+        return Unavailable("nats: the subscription has ended: {why}")
+      }
+      none -> {}
+    }
+    none
+  }
+
+  // Stops it: messages already received still come, then it ends.
+  fn unsubscribe(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(Unsub(self.sid, 0, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  /*
+    Ends it by itself once `n` messages in all have come from the server,
+    as Rust's unsubscribe_after: those already received count, and stay
+    readable (if `n` had already come, it ends at once, after them).
+  */
+  fn auto_unsubscribe(self, n: Int) -> ! {
+    if n < 1 {
+      return Invalid("nats: auto_unsubscribe takes at least 1 message, got {n}")
+    }
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(Unsub(self.sid, n, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  // Stops it without losing a message: the server stops sending, and
+  // what it already sent comes through before it ends. Waits for that.
+  fn drain(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(DrainSub(self.sid, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  /*
+    How many messages (and bytes) can wait unread before new ones are
+    dropped (524288 and 64 MB unless the connection's pending_msgs and
+    pending_bytes say otherwise).
+  */
+  fn set_pending_limits(self, msgs: Int, bytes: Int) -> ! {
+    if msgs < 1 or bytes < 1 {
+      return Invalid("nats: pending limits are at least 1, got {msgs} messages and {bytes} bytes")
+    }
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(Limits(self.sid, msgs, bytes, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  // Messages and bytes received but not read yet, and how many were dropped.
+  fn pending(self) -> Pending {
+    let reply: Channel[Pending] = channel()
+    self.conn.box.send(Waiting(self.sid, reply))
+    reply.receive_within(5_000) ?? Pending(0, 0, 0)
+  }
+}
+
+type Pending {
+  msgs: Int
+  bytes: Int
+  dropped: Int
+}
+
+// What the connection's process sends a subscription's process.
+enum Item {
+  Deliver(m: Msg, sid: Int)
+  End(why: String)
+}
+
+// A subscription's process: messages from the connection, on to `out`,
+// telling the connection as each is taken (for pending counts).
+private fn deliver(inbox: Channel[Item], out: Channel[Msg], ended: Channel[String], conn: Conn) {
+  for item in inbox {
+    match item {
+      Deliver(m, sid) -> {
+        var x = m
+        x.conn = conn
+        out.send(x)
+        conn.box.send(Taken(sid, m.data.len()))
+      }
+      End(why) -> {
+        ended.send(why)
+        out.close()
+        return
+      }
+    }
+  }
+}
+
+// Tells the connection when a subscription's process ends (its messages
+// closed by the program, or it ended), so it unsubscribes.
+private fn watch_relay(p: Process, box: Channel[Cmd], sid: Int) {
+  let _ = p.wait()
+  box.send(Gone(sid))
+}
+
+// ================================================================ checks
+
+/*
+  Subjects are tokens separated by dots, without spaces or control
+  characters; `*` and `>` (the last token) are wildcards, only for
+  subscribing. Checked before sending, so a subject can never add a
+  command of its own.
+*/
+private fn check_subject(subject: String, wildcards: Bool) -> ! {
+  if subject == "" {
+    return Invalid("nats: a subject can't be empty")
+  }
+  let tokens = subject.split(".")
+  var i = 0
+  for t in tokens {
+    if t == "" {
+      return Invalid("nats: a subject has no empty token (two dots, or a dot at an end): {visible_subject(subject)}")
+    }
+    check_token("subject", t)?
+    if (t == "*" or t == ">") and not wildcards {
+      return Invalid("nats: wildcards (* and >) are for subscribing, not publishing: {visible_subject(subject)}")
+    }
+    if t == ">" and i != tokens.len() - 1 {
+      return Invalid("nats: > is only the last token of a subject: {visible_subject(subject)}")
+    }
+    i += 1
+  }
+}
+
+private fn check_token(what: String, t: String) -> ! {
+  let b = t.to_bytes()
+  var i = 0
+  while i < b.len() {
+    let c = b.byte(i)
+    if c <= 32 or c == 127 {
+      return Invalid("nats: a {what} can't contain spaces or control characters: {visible_subject(t)}")
+    }
+    i += 1
+  }
+}
+
+// A subject shown in a message: never more than 200 bytes, control characters as ?.
+private fn visible_subject(s: String) -> String {
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+  while i < b.len() and i < 200 {
+    let c = b.byte(i)
+    out.push(if c < 32 or c == 127 { 63 } else { c })
+    i += 1
+  }
+  (Bytes.from_list(out) ?? "".to_bytes()).to_string() ?? "?"
+}
+
+// ================================================================ the wire
+
+// A PUB or HPUB ready to send, and its size as the server counts it
+// (headers and data).
+type Frame {
+  bytes: Bytes
+  total: Int
+}
+
+// PUB or HPUB: the whole frame, checked against the server's limits.
+private fn pub_frame(m: Msg, info: Info) -> Frame! {
+  let reply = if m.reply != "" { " {m.reply}" } else { "" }
+  if m.headers.len() == 0 {
+    too_big(m.data.len(), info)?
+    return Frame("PUB {m.subject}{reply} {m.data.len()}\r\n".to_bytes() + m.data + crlf(), m.data.len())
+  }
+  if not (info.headers ?? false) {
+    return Invalid("nats: this server doesn't take headers (NATS 2.2 and later do)")
+  }
+  let h = encode_headers(m.headers)?
+  let total = h.len() + m.data.len()
+  too_big(total, info)?
+  Frame("HPUB {m.subject}{reply} {h.len()} {total}\r\n".to_bytes() + h + m.data + crlf(), total)
+}
+
+private fn too_big(total: Int, info: Info) -> ! {
+  if total > info.max_payload {
+    return Invalid("nats: a message of {total} bytes (headers included), more than the {info.max_payload} the server takes", {"max_payload": "{info.max_payload}"})
+  }
+}
+
+private fn crlf() -> Bytes {
+  "\r\n".to_bytes()
+}
+
+// NATS/1.0, then a line per value, then a blank line.
+private fn encode_headers(headers: Map[String, List[String]]) -> Bytes! {
+  var text = "NATS/1.0\r\n"
+  for name in headers.keys() {
+    if name == "" or name.contains(":") {
+      return Invalid("nats: a header name can't be empty or contain a colon: {visible_subject(name)}")
+    }
+    check_token("header name", name)?
+    for v in headers[name] ?? [] {
+      if v.contains("\r") or v.contains("\n") {
+        return Invalid("nats: a header value can't contain a line break (header {name})")
+      }
+      text = text + "{name}: {v}\r\n"
+    }
+  }
+  (text + "\r\n").to_bytes()
+}
+
+type Head {
+  headers: Map[String, List[String]]
+  status: Int
+  description: String
+}
+
+// The headers of a received message (HMSG).
+private fn decode_headers(b: Bytes) -> Head! {
+  let text = b.to_string() ?? ""
+  let lines = text.split("\r\n")
+  let first = lines[0]
+  if not first.starts_with("NATS/1.0") {
+    return Failed("nats: headers that don't start with NATS/1.0")
+  }
+  var status = 0
+  var description = ""
+  let after = first.slice(8, first.len()).trim()
+  if after != "" {
+    let space = after.find(" ") ?? after.len()
+    status = after.slice(0, space).to_int() ?? 0
+    description = after.slice(space, after.len()).trim()
+  }
+  var headers: Map[String, List[String]] = {}
+  var i = 1
+  while i < lines.len() {
+    let line = lines[i]
+    i += 1
+    if line == "" {
+      continue
+    }
+    let colon = line.find(":") ?? -1
+    if colon <= 0 {
+      return Failed("nats: a header line without a name: {visible_subject(line)}")
+    }
+    let name = line.slice(0, colon)
+    var values = headers[name] ?? []
+    values.push(line.slice(colon + 1, line.len()).trim())
+    headers[name] = values
+  }
+  Head(headers, status, description)
+}
+
+// 22 random characters from 62, as NATS's NUIDs.
+private fn nuid() -> String {
+  let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+  var out = ""
+  for i in 0..22 {
+    let n = math.random_int(0, 61)
+    out = out + digits.slice(n, n + 1)
+  }
+  out
+}
+
+// ================================================================ failures
+
+private fn as_error(kind: String, message: String, fields: Map[String, String]) -> Error {
+  var out: Error? = none
+  raise_kind(kind, message, fields) catch e { out = e }
+  out ?? panic("nats: a failure that wasn't")
+}
+
+private fn raise_kind(kind: String, message: String, fields: Map[String, String]) -> ! {
+  match kind {
+    "Invalid" -> Invalid(message, fields)
+    "Forbidden" -> Forbidden(message, fields)
+    "Unauthorized" -> Unauthorized(message, fields)
+    "Failed" -> Failed(message, fields)
+    "NotFound" -> NotFound(message, fields)
+    "Conflict" -> Conflict(message, fields)
+    _ -> Unavailable(message, fields)
+  }
+}
+
+// What a server's -ERR means.
+private fn server_error(text: String) -> Error {
+  let lower = text.lower()
+  if lower.contains("authorization violation") or lower.contains("authentication") or lower.contains("user authentication") {
+    return as_error("Unauthorized", "nats: {text}", {"server": text})
+  }
+  if lower.contains("permissions violation") {
+    return as_error("Forbidden", "nats: {text}", {"server": text})
+  }
+  if lower.contains("maximum payload") or lower.contains("invalid") or lower.contains("unknown protocol") {
+    return as_error("Invalid", "nats: {text}", {"server": text})
+  }
+  as_error("Failed", "nats: {text}", {"server": text})
+}
+
+private fn closed_error(why: String) -> Error {
+  as_error("Unavailable", "nats: the connection is closed: {why}", {"closed": "yes"})
+}
+
+private fn wait_bool(conn: Conn, box: Channel[Bool!]) -> Bool! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> return late(conn)
+  }
+}
+
+private fn wait_int(conn: Conn, box: Channel[Int!]) -> Int! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> return late(conn)
+  }
+}
+
+private fn wait_string(conn: Conn, box: Channel[String!]) -> String! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> return late(conn)
+  }
+}
+
+private fn late(conn: Conn) -> Error {
+  as_error("Unavailable", "nats: no answer in {conn.timeout_ms} ms", {"timeout": "yes"})
+}
+
+// ================================================================ the process
+
+enum Cmd {
+  // From the reader: a frame, or the end of the connection.
+  Got(f: In, gen: Int)
+  Lost(why: String, gen: Int)
+  // Time to ping the server (keepalive), or to give up draining.
+  Tick(gen: Int)
+  // From the program.
+  Pub(frame: Frame, size: Int, reply: Channel[Bool!])
+  Flush(reply: Channel[Bool!])
+  Ask(m: Msg, reply: Channel[Msg!], sent: Channel[String!])
+  Forget(id: String)
+  Subscribe(subject: String, queue: String, inbox: Channel[Item], reply: Channel[Int!])
+  Unsub(sid: Int, max: Int, reply: Channel[Bool!])
+  DrainSub(sid: Int, reply: Channel[Bool!])
+  Limits(sid: Int, msgs: Int, bytes: Int, reply: Channel[Bool!])
+  Waiting(sid: Int, reply: Channel[Pending])
+  Taken(sid: Int, size: Int)
+  Gone(sid: Int)
+  Listen(out: Channel[Event])
+  Status(reply: Channel[String])
+  About(reply: Channel[Info])
+  Counts(reply: Channel[Stats])
+  Where(reply: Channel[String])
+  Known(reply: Channel[List[String]])
+  Drain(reply: Channel[Bool!])
+  Shut(reply: Channel[Bool!])
+}
+
+// What the reader read.
+enum In {
+  M(subject: String, sid: Int, reply: String, head: Bytes, data: Bytes)
+  Hello(info: Info, text: String)
+  Ping
+  Pong
+  Ok
+  Err(text: String)
+}
+
+// A subscription, kept by the connection's process.
+type SubState {
+  subject: String
+  queue: String
+  inbox: Channel[Item]
+  // Ends after this many messages in all (0: never).
+  max: Int
+  delivered: Int
+  pending_msgs: Int
+  pending_bytes: Int
+  limit_msgs: Int
+  limit_bytes: Int
+  dropped: Int
+  slow: Bool
+  // Draining: who waits for its end.
+  draining: List[Channel[Bool!]]
+  // The connection is draining it: ended, its messages still being read.
+  closing: Bool
+}
+
+// A ping on its way: a flush waits for its pong, or none (keepalive).
+type PingWait {
+  reply: Channel[Bool!]?
+  // Drains wait for this pong before ending their subscriptions.
+  drain_sids: List[Int]
+}
+
+// The process that owns a connection.
+type Owner {
+  box: Channel[Cmd]
+  cfg: Config
+  link: Link
+  info: Info
+  server: Server
+  servers: List[Server]
+  gen: Int
+  reader: Process
+  ticker: Process?
+  // "connected", "reconnecting", "draining", "closed".
+  state: String
+  why: String
+  out: List[Bytes]
+  out_size: Int
+  // Publishes kept while reconnecting.
+  held: List[Bytes]
+  held_size: Int
+  pings: List[PingWait]
+  pings_out: Int
+  subs: Map[Int, SubState]
+  next_sid: Int
+  // Requests: one subscription for every answer (prefix.*), and who
+  // waits for each.
+  resp_sid: Int
+  resp_prefix: String
+  answers: Map[String, Channel[Msg!]]
+  listeners: List[Channel[Event]]
+  stats: Stats
+  shutting: List[Channel[Bool!]]
+  drainers: List[Channel[Bool!]]
+  drain_by: Int
+
+  var fn handle(self, cmd: Cmd) {
+    match cmd {
+      Got(f, gen) -> {
+        if gen == self.gen and self.state != "closed" {
+          self.got(f)
+        }
+      }
+      Lost(why, gen) -> {
+        if gen == self.gen {
+          self.lost(why)
+        }
+      }
+      Tick(gen) -> self.tick(gen)
+      Pub(frame, size, reply) -> self.publish(frame, size, reply)
+      Flush(reply) -> self.flush(reply)
+      Ask(m, reply, sent) -> self.ask(m, reply, sent)
+      Forget(id) -> self.answers.remove(id)
+      Subscribe(subject, queue, inbox, reply) -> self.subscribe(subject, queue, inbox, reply)
+      Unsub(sid, max, reply) -> self.unsub(sid, max, reply)
+      DrainSub(sid, reply) -> self.drain_sub(sid, reply)
+      Limits(sid, msgs, bytes, reply) -> self.limits(sid, msgs, bytes, reply)
+      Waiting(sid, reply) -> {
+        match self.subs[sid] {
+          some(s) -> reply.send(Pending(s.pending_msgs, s.pending_bytes, s.dropped))
+          none -> reply.send(Pending(0, 0, 0))
+        }
+      }
+      Taken(sid, size) -> self.taken(sid, size)
+      Gone(sid) -> self.gone(sid)
+      Listen(out) -> {
+        if self.state == "closed" {
+          out.send(Closed(self.why))
+          out.close()
+          return
+        }
+        self.listeners.push(out)
+      }
+      Status(reply) -> reply.send(self.state)
+      About(reply) -> reply.send(self.info)
+      Counts(reply) -> reply.send(self.stats)
+      Where(reply) -> reply.send(if self.state == "connected" or self.state == "draining" { server_url(self.server) } else { "" })
+      Known(reply) -> {
+        var urls: List[String] = []
+        for s in self.servers {
+          urls.push(server_url(s))
+        }
+        reply.send(urls)
+      }
+      Drain(reply) -> self.drain(reply)
+      Shut(reply) -> self.shut(reply)
+    }
+  }
+
+  // ------------------------------------------------ writing
+
+  // Queued, and written when the process has nothing else to do.
+  var fn write(self, data: Bytes) {
+    if self.state == "reconnecting" {
+      return
+    }
+    self.out.push(data)
+    self.out_size += data.len()
+    if self.out_size >= 65_536 {
+      self.write_out()
+    }
+  }
+
+  var fn write_out(self) {
+    if self.out.len() == 0 or self.state == "closed" or self.state == "reconnecting" {
+      return
+    }
+    let data = join_all(self.out)
+    self.out = []
+    self.out_size = 0
+    // A write that fails means the connection broke: the reader finds
+    // out too, and says so.
+    let _ = self.link.send(data)
+  }
+
+  // ------------------------------------------------ what the program asks
+
+  var fn publish(self, f: Frame, size: Int, reply: Channel[Bool!]) {
+    if self.state == "closed" {
+      reply.send(closed_error(self.why))
+      return
+    }
+    // The server now may take less than the first one did.
+    too_big(f.total, self.info) catch e {
+      reply.send(e)
+      return
+    }
+    if self.state == "reconnecting" {
+      if self.held_size + f.bytes.len() > self.cfg.reconnect_buffer {
+        reply.send(as_error("Unavailable", "nats: reconnecting, and the {self.cfg.reconnect_buffer} bytes kept meanwhile are full", {"reconnecting": "yes"}))
+        return
+      }
+      self.held.push(f.bytes)
+      self.held_size += f.bytes.len()
+    } else {
+      self.write(f.bytes)
+    }
+    self.stats.out_msgs += 1
+    self.stats.out_bytes += size
+    reply.send(true)
+  }
+
+  var fn flush(self, reply: Channel[Bool!]) {
+    if self.state == "closed" {
+      reply.send(closed_error(self.why))
+      return
+    }
+    self.pings.push(PingWait(reply, []))
+    if self.state != "reconnecting" {
+      self.write("PING\r\n".to_bytes())
+    }
+  }
+
+  var fn ask(self, m: Msg, reply: Channel[Msg!], sent: Channel[String!]) {
+    if self.state == "closed" {
+      sent.send(closed_error(self.why))
+      return
+    }
+    if self.resp_prefix == "" {
+      self.resp_prefix = "{self.cfg.inbox_prefix}.{nuid()}"
+      self.resp_sid = self.next_sid
+      self.next_sid += 1
+      self.write("SUB {self.resp_prefix}.* {self.resp_sid}\r\n".to_bytes())
+    }
+    let id = nuid()
+    var out = m
+    out.reply = "{self.resp_prefix}.{id}"
+    let frame = pub_frame(out, self.info) catch e {
+      sent.send(e)
+      return
+    }
+    self.answers[id] = reply
+    sent.send(id)
+    self.publish(frame, m.data.len(), channel())
+  }
+
+  var fn subscribe(self, subject: String, queue: String, inbox: Channel[Item], reply: Channel[Int!]) {
+    if self.state == "closed" {
+      reply.send(closed_error(self.why))
+      return
+    }
+    if self.state == "draining" {
+      reply.send(as_error("Unavailable", "nats: the connection is draining: no new subscriptions", {"draining": "yes"}))
+      return
+    }
+    let sid = self.next_sid
+    self.next_sid += 1
+    self.subs[sid] = SubState(subject, queue, inbox, 0, 0, 0, 0, self.cfg.pending_msgs, self.cfg.pending_bytes, 0, false, [], false)
+    self.write(sub_line(subject, queue, sid))
+    reply.send(sid)
+  }
+
+  var fn unsub(self, sid: Int, max: Int, reply: Channel[Bool!]) {
+    match self.subs[sid] {
+      none -> reply.send(as_error("Invalid", "nats: the subscription has ended", {}))
+      some(s) -> {
+        if max > 0 {
+          var x = s
+          x.max = max
+          self.subs[sid] = x
+          if x.delivered >= max {
+            self.end_sub(sid, "auto-unsubscribed after {max} messages")
+          } else {
+            self.write("UNSUB {sid} {max}\r\n".to_bytes())
+          }
+        } else {
+          self.write("UNSUB {sid}\r\n".to_bytes())
+          self.end_sub(sid, "unsubscribed")
+        }
+        reply.send(true)
+      }
+    }
+  }
+
+  var fn drain_sub(self, sid: Int, reply: Channel[Bool!]) {
+    match self.subs[sid] {
+      none -> reply.send(as_error("Invalid", "nats: the subscription has ended", {}))
+      some(s) -> {
+        var x = s
+        x.draining.push(reply)
+        self.subs[sid] = x
+        if x.draining.len() == 1 {
+          self.write("UNSUB {sid}\r\n".to_bytes())
+          // Every message the server sent before the UNSUB comes before
+          // the answer to this ping.
+          self.pings.push(PingWait(none, [sid]))
+          if self.state != "reconnecting" {
+            self.write("PING\r\n".to_bytes())
+          }
+        }
+      }
+    }
+  }
+
+  var fn limits(self, sid: Int, msgs: Int, bytes: Int, reply: Channel[Bool!]) {
+    match self.subs[sid] {
+      none -> reply.send(as_error("Invalid", "nats: the subscription has ended", {}))
+      some(s) -> {
+        var x = s
+        x.limit_msgs = msgs
+        x.limit_bytes = bytes
+        self.subs[sid] = x
+        reply.send(true)
+      }
+    }
+  }
+
+  // A subscription's process gave a message to the program.
+  var fn taken(self, sid: Int, size: Int) {
+    match self.subs[sid] {
+      some(s) -> {
+        var x = s
+        x.pending_msgs -= 1
+        x.pending_bytes -= size
+        if x.slow and x.pending_msgs < x.limit_msgs and x.pending_bytes < x.limit_bytes {
+          x.slow = false
+        }
+        self.subs[sid] = x
+      }
+      none -> {}
+    }
+  }
+
+  // A subscription's process ended: the server stops sending to it.
+  var fn gone(self, sid: Int) {
+    match self.subs[sid] {
+      some(s) -> {
+        if not s.closing {
+          self.write("UNSUB {sid}\r\n".to_bytes())
+        }
+        self.subs.remove(sid)
+      }
+      none -> {}
+    }
+    self.check_drained()
+  }
+
+  // Ends a subscription the connection drains: it stays until its
+  // messages have been read (its process ends).
+  var fn close_sub(self, sid: Int) {
+    match self.subs[sid] {
+      some(s) -> {
+        var x = s
+        x.closing = true
+        x.inbox.send(End("drained"))
+        for r in x.draining {
+          r.send(true)
+        }
+        x.draining = []
+        self.subs[sid] = x
+      }
+      none -> {}
+    }
+  }
+
+  var fn end_sub(self, sid: Int, why: String) {
+    match self.subs[sid] {
+      some(s) -> {
+        s.inbox.send(End(why))
+        for r in s.draining {
+          r.send(true)
+        }
+        self.subs.remove(sid)
+      }
+      none -> {}
+    }
+  }
+
+  // ------------------------------------------------ what the server sends
+
+  var fn got(self, f: In) {
+    match f {
+      M(subject, sid, reply, head, data) -> self.message(subject, sid, reply, head, data)
+      Ping -> self.write("PONG\r\n".to_bytes())
+      Pong -> self.pong()
+      Ok -> {}
+      Err(text) -> self.server_err(text)
+      Hello(info, text) -> self.hello(info)
+    }
+  }
+
+  var fn message(self, subject: String, sid: Int, reply: String, head: Bytes, data: Bytes) {
+    self.stats.in_msgs += 1
+    self.stats.in_bytes += data.len()
+    var m = Msg(subject, reply, data, {}, 0, "", none)
+    if head.len() > 0 {
+      let h = decode_headers(head) catch e {
+        self.notify(ServerError("a message on {visible_subject(subject)} with headers that can't be read"))
+        return
+      }
+      m.headers = h.headers
+      m.status = h.status
+      m.description = h.description
+    }
+
+    // An answer to a request.
+    if sid == self.resp_sid and self.resp_prefix != "" {
+      let id = subject.slice(self.resp_prefix.len() + 1, subject.len())
+      match self.answers[id] {
+        some(r) -> {
+          self.answers.remove(id)
+          if m.status == 503 {
+            r.send(as_error("Unavailable", "nats: no one is listening on the subject", {"no_responders": "yes"}))
+          } else {
+            r.send(m)
+          }
+        }
+        none -> {}
+      }
+      return
+    }
+
+    match self.subs[sid] {
+      none -> {}
+      some(s) -> {
+        var x = s
+        x.delivered += 1
+        if x.pending_msgs >= x.limit_msgs or x.pending_bytes + data.len() > x.limit_bytes {
+          x.dropped += 1
+          if not x.slow {
+            x.slow = true
+            self.subs[sid] = x
+            self.notify(SlowConsumer(x.subject))
+          } else {
+            self.subs[sid] = x
+          }
+        } else {
+          x.pending_msgs += 1
+          x.pending_bytes += data.len()
+          self.subs[sid] = x
+          x.inbox.send(Deliver(m, sid))
+        }
+        if x.max > 0 and x.delivered >= x.max {
+          self.end_sub(sid, "auto-unsubscribed after {x.max} messages")
+        }
+      }
+    }
+  }
+
+  var fn pong(self) {
+    self.pings_out = 0
+    if self.pings.len() == 0 {
+      return
+    }
+    let p = self.pings[0]
+    self.pings = drop_first(self.pings)
+    match p.reply {
+      some(r) -> r.send(true)
+      none -> {}
+    }
+    for sid in p.drain_sids {
+      if self.state == "draining" {
+        self.close_sub(sid)
+      } else {
+        self.end_sub(sid, "drained")
+      }
+    }
+    self.check_drained()
+  }
+
+  var fn server_err(self, text: String) {
+    let t = unquote(text)
+    let lower = t.lower()
+    // Refusals after the fact: the connection stays.
+    if lower.starts_with("permissions violation") or lower.starts_with("invalid subject") or lower.starts_with("invalid queue") {
+      self.notify(ServerError(t))
+      return
+    }
+    // Anything else closes the connection: the server says why first.
+    self.why = t
+    self.notify(ServerError(t))
+  }
+
+  // An INFO after connecting: servers announced, lame duck mode.
+  var fn hello(self, info: Info) {
+    let before = self.servers.len()
+    if self.cfg.use_discovered {
+      self.discover(info)
+    }
+    if self.servers.len() > before {
+      var urls: List[String] = []
+      for u in info.connect_urls ?? [] {
+        urls.push(u)
+      }
+      self.notify(Discovered(urls))
+    }
+    if info.ldm ?? false {
+      self.notify(LameDuck)
+    }
+    self.info = merge_info(self.info, info)
+  }
+
+  var fn discover(self, info: Info) {
+    for u in info.connect_urls ?? [] {
+      let hp = host_port(u, u, 4222) catch e { continue }
+      var known = false
+      for s in self.servers {
+        if s.host == hp.host and s.port == hp.port {
+          known = true
+        }
+      }
+      if not known {
+        // A WebSocket client is told the servers' WebSocket ports.
+        self.servers.push(Server(hp.host, hp.port, self.server.secure, self.server.web, self.server.path, true, 0, 0))
+      }
+    }
+  }
+
+  var fn notify(self, e: Event) {
+    for l in self.listeners {
+      l.send(e)
+    }
+  }
+
+  // ------------------------------------------------ keepalive
+
+  var fn tick(self, gen: Int) {
+    if self.state == "draining" and self.drain_by > 0 and time.now_ms() >= self.drain_by {
+      self.finish("closed")
+      return
+    }
+    if gen != self.gen or self.state != "connected" and self.state != "draining" {
+      return
+    }
+    if self.pings_out >= self.cfg.max_pings_out {
+      self.lost("stale connection: {self.pings_out} pings without an answer")
+      return
+    }
+    self.pings_out += 1
+    self.pings.push(PingWait(none, []))
+    self.write("PING\r\n".to_bytes())
+  }
+
+  // ------------------------------------------------ draining and closing
+
+  var fn drain(self, reply: Channel[Bool!]) {
+    if self.state == "closed" {
+      reply.send(true)
+      return
+    }
+    self.drainers.push(reply)
+    if self.state == "draining" {
+      return
+    }
+    self.state = "draining"
+    self.drain_by = time.now_ms() + self.cfg.drain_timeout
+    spawn tick_once(self.box, self.cfg.drain_timeout, self.gen)
+    var sids: List[Int] = []
+    for sid in self.subs.keys() {
+      self.write("UNSUB {sid}\r\n".to_bytes())
+      sids.push(sid)
+    }
+    self.pings.push(PingWait(none, sids))
+    self.write("PING\r\n".to_bytes())
+    self.check_drained()
+  }
+
+  // Draining ends when every subscription has, and its messages were read.
+  var fn check_drained(self) {
+    if self.state != "draining" or self.subs.len() > 0 {
+      return
+    }
+    // The pong for the drain's ping came (no ping waits for subscriptions).
+    for p in self.pings {
+      if p.drain_sids.len() > 0 {
+        return
+      }
+    }
+    self.finish("closed")
+  }
+
+  var fn shut(self, reply: Channel[Bool!]) {
+    self.finish("closed")
+    reply.send(true)
+  }
+
+  // The connection ended: what was published goes first.
+  var fn finish(self, why: String) {
+    if self.state == "closed" {
+      return
+    }
+    if self.state == "connected" or self.state == "draining" {
+      self.write_out()
+    }
+    self.state = "closed"
+    if self.why == "" {
+      self.why = why
+    }
+    let e = closed_error(self.why)
+    for sid in self.subs.keys() {
+      self.end_sub(sid, self.why)
+    }
+    for p in self.pings {
+      match p.reply {
+        some(r) -> r.send(e)
+        none -> {}
+      }
+    }
+    self.pings = []
+    for id in self.answers.keys() {
+      match self.answers[id] {
+        some(r) -> r.send(e)
+        none -> {}
+      }
+    }
+    self.answers = {}
+    for r in self.drainers {
+      r.send(true)
+    }
+    self.drainers = []
+    self.notify(Closed(self.why))
+    for l in self.listeners {
+      l.close()
+    }
+    self.listeners = []
+    match self.ticker {
+      some(t) -> t.stop()
+      none -> {}
+    }
+    self.reader.stop()
+    self.link.shut()
+  }
+
+  // ------------------------------------------------ reconnecting
+
+  // The connection was lost: reconnect (if allowed), or end.
+  var fn lost(self, why: String) {
+    if self.state == "closed" or self.state == "reconnecting" {
+      return
+    }
+    // A server that said why it closed: that's the reason.
+    let reason = if self.why != "" { self.why } else { why }
+    if not self.cfg.reconnect or self.state == "draining" {
+      self.why = reason
+      self.finish(reason)
+      return
+    }
+    self.state = "reconnecting"
+    self.why = ""
+    self.out = []
+    self.out_size = 0
+    match self.ticker {
+      some(t) -> t.stop()
+      none -> {}
+    }
+    self.ticker = none
+    self.reader.stop()
+    self.link.shut()
+    self.gen += 1
+    self.notify(Disconnected(reason))
+    // Flushes can't be answered by this connection's pongs.
+    let e = as_error("Unavailable", "nats: the connection was lost ({reason}); reconnecting", {"reconnecting": "yes"})
+    for p in self.pings {
+      match p.reply {
+        some(r) -> r.send(e)
+        none -> {}
+      }
+    }
+    var drains: List[Int] = []
+    for p in self.pings {
+      for sid in p.drain_sids {
+        drains.push(sid)
+      }
+    }
+    self.pings = []
+    self.pings_out = 0
+    // Subscriptions draining: the server forgot them with the connection.
+    for sid in drains {
+      self.end_sub(sid, "drained")
+    }
+    self.reconnect(reason)
+  }
+
+  var fn reconnect(self, reason: String) {
+    // The server just lost waits its turn: start with the next one.
+    var order = rotate_from(self.servers, self.server)
+    // Every way out is a return: connected, closed by the program, or out
+    // of tries.
+    while true {
+      var tried_any = false
+      for i in 0..order.len() {
+        let s = order[i]
+        if self.cfg.max_reconnects >= 0 and s.tries >= self.cfg.max_reconnects {
+          continue
+        }
+        tried_any = true
+        // Not the same server again before reconnect_wait has passed.
+        let jitter = if s.secure { self.cfg.reconnect_jitter_tls } else { self.cfg.reconnect_jitter }
+        let ready_at = s.last_try + self.cfg.reconnect_wait + (if jitter > 0 { math.random_int(0, jitter) } else { 0 })
+        self.wait_until(ready_at)
+        if self.state != "reconnecting" {
+          return
+        }
+        var t = s
+        t.tries += 1
+        t.last_try = time.now_ms()
+        order[i] = t
+        self.servers = replace_server(self.servers, t)
+        match link_up(self.cfg, t) {
+          ok(l) -> {
+            var good = t
+            good.tries = 0
+            self.servers = replace_server(self.servers, good)
+            self.up(l, good)
+            self.stats.reconnects += 1
+            self.notify(Reconnected(server_url(good)))
+            return
+          }
+          err(e) -> {}
+        }
+      }
+      if not tried_any {
+        self.why = "{reason}; no server answered after {self.cfg.max_reconnects} tries each"
+        self.finish(self.why)
+        return
+      }
+      order = self.servers
+    }
+  }
+
+  // Waits until `at`, answering the program meanwhile.
+  var fn wait_until(self, at: Int) {
+    while self.state == "reconnecting" {
+      let left = at - time.now_ms()
+      if left <= 0 {
+        return
+      }
+      match self.box.receive_within(left) {
+        some(cmd) -> self.handle(cmd)
+        none -> {}
+      }
+    }
+  }
+
+  // Connected (again): the reader, the keepalive, the subscriptions, and
+  // what was published meanwhile.
+  var fn up(self, l: Linked, s: Server) {
+    self.link = l.link
+    self.info = l.info
+    self.server = s
+    if self.cfg.use_discovered {
+      self.discover(l.info)
+    }
+    self.state = "connected"
+    self.reader = spawn read_frames(l.link, self.box, l.rest, l.info.max_payload, self.gen)
+    self.ticker = spawn tick(self.box, self.cfg.ping_interval, self.gen)
+    for sid in self.subs.keys() {
+      match self.subs[sid] {
+        some(x) -> {
+          self.write(sub_line(x.subject, x.queue, sid))
+          if x.max > 0 {
+            self.write("UNSUB {sid} {x.max - x.delivered}\r\n".to_bytes())
+          }
+        }
+        none -> {}
+      }
+    }
+    if self.resp_prefix != "" {
+      self.write("SUB {self.resp_prefix}.* {self.resp_sid}\r\n".to_bytes())
+    }
+    for frame in self.held {
+      self.write(frame)
+    }
+    // Flushes and drains asked for while reconnecting: their pings.
+    for p in self.pings {
+      self.write("PING\r\n".to_bytes())
+    }
+    self.held = []
+    self.held_size = 0
+    self.write_out()
+  }
+}
+
+private fn sub_line(subject: String, queue: String, sid: Int) -> Bytes {
+  if queue == "" {
+    return "SUB {subject} {sid}\r\n".to_bytes()
+  }
+  "SUB {subject} {queue} {sid}\r\n".to_bytes()
+}
+
+private fn server_url(s: Server) -> String {
+  var scheme = if s.secure { "tls" } else { "nats" }
+  // WebSocket's path, when it isn't the root.
+  var path = ""
+  if s.web {
+    scheme = if s.secure { "wss" } else { "ws" }
+    path = if s.path == "/" { "" } else { s.path }
+  }
+  if s.host.contains(":") {
+    return "{scheme}://[{s.host}]:{s.port}{path}"
+  }
+  "{scheme}://{s.host}:{s.port}{path}"
+}
+
+private fn replace_server(list: List[Server], s: Server) -> List[Server] {
+  var out: List[Server] = []
+  for x in list {
+    if x.host == s.host and x.port == s.port {
+      out.push(s)
+    } else {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// The servers, starting after `s`.
+private fn rotate_from(list: List[Server], s: Server) -> List[Server] {
+  var at = 0
+  var i = 0
+  for x in list {
+    if x.host == s.host and x.port == s.port {
+      at = i + 1
+    }
+    i += 1
+  }
+  var out: List[Server] = []
+  for k in 0..list.len() {
+    out.push(list[(at + k) % list.len()])
+  }
+  out
+}
+
+// A later INFO updates what changes (limits, announced servers, lame duck).
+private fn merge_info(old: Info, new: Info) -> Info {
+  var i = old
+  if new.max_payload > 0 {
+    i.max_payload = new.max_payload
+  }
+  i.connect_urls = new.connect_urls
+  i.ldm = new.ldm
+  i
+}
+
+private fn drop_first(ps: List[PingWait]) -> List[PingWait] {
+  var out: List[PingWait] = []
+  var i = 1
+  while i < ps.len() {
+    out.push(ps[i])
+    i += 1
+  }
+  out
+}
+
+// Never called with nothing to join.
+private fn join_all(parts: List[Bytes]) -> Bytes {
+  var level = parts
+  while level.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < level.len() {
+      next.push(level[i] + level[i + 1])
+      i += 2
+    }
+    if i < level.len() {
+      next.push(level[i])
+    }
+    level = next
+  }
+  level[0]
+}
+
+private fn tick(box: Channel[Cmd], ms: Int, gen: Int) {
+  while true {
+    time.sleep(ms)
+    box.send(Tick(gen))
+  }
+}
+
+private fn tick_once(box: Channel[Cmd], ms: Int, gen: Int) {
+  time.sleep(ms)
+  box.send(Tick(gen))
+}
+
+// The process that owns the connection: it handles everything asked,
+// and writes what's queued whenever nothing else waits.
+private fn run(box: Channel[Cmd], cfg: Config, servers: List[Server], l: Linked, s: Server) {
+  let reader = spawn read_frames(l.link, box, l.rest, l.info.max_payload, 0)
+  var o = Owner(box, cfg, l.link, l.info, s, servers, 0, reader, none, "connected", "", [], 0, [], 0, [], 0, {}, 1, 0, "", {}, [], Stats(0, 0, 0, 0, 0), [], [], 0)
+  if cfg.use_discovered {
+    o.discover(l.info)
+  }
+  o.ticker = spawn tick(box, cfg.ping_interval, 0)
+  for cmd in box {
+    o.handle(cmd)
+    // More already waiting: handle it before writing, to write in batches.
+    while o.state != "closed" {
+      match box.receive_within(0) {
+        some(next) -> o.handle(next)
+        none -> break
+      }
+    }
+    o.write_out()
+    if o.state == "closed" {
+      // Answer what still comes, so nobody waits for nothing.
+      for late in box {
+        o.handle(late)
+      }
+    }
+  }
+}
+
+// ================================================================ reading
+
+// The reader: frames from the socket, to the connection's process.
+private fn read_frames(link: Link, box: Channel[Cmd], rest: Bytes, max_payload: Int, gen: Int) {
+  var buf = rest
+  var at = 0
+  while true {
+    let step = parse(buf, at, max_payload) catch e {
+      box.send(Lost(e.message, gen))
+      return
+    }
+    match step {
+      some(p) -> {
+        box.send(Got(p.item, gen))
+        at = p.next
+        continue
+      }
+      none -> {}
+    }
+    if at > 0 {
+      buf = buf.slice(at, buf.len())
+      at = 0
+    }
+    match link.recv() {
+      some(chunk) -> buf = buf + chunk
+      none -> {
+        box.send(Lost("the server closed the connection", gen))
+        return
+      }
+    }
+  }
+}
+
+type Parsed {
+  item: In
+  next: Int
+}
+
+// The next thing the server sent, from `at`: none until it has all come.
+private fn parse(buf: Bytes, at: Int, max_payload: Int) -> Parsed?! {
+  let end = find_crlf(buf, at)
+  if end < 0 {
+    if buf.len() - at > 65_536 + 1_024 {
+      return Failed("nats: a line of more than 64 KB from the server")
+    }
+    return none
+  }
+  let line = buf.slice(at, end).to_string() ?? ""
+  let space = line.find(" ") ?? line.len()
+  let op = line.slice(0, space).upper()
+  let args = line.slice(space, line.len()).trim()
+  let after = end + 2
+  match op {
+    "MSG" -> {
+      let parts = split_args(args)
+      if parts.len() != 3 and parts.len() != 4 {
+        return Failed("nats: a MSG line that can't be read")
+      }
+      let size = parts[parts.len() - 1].to_int() ?? -1
+      if size < 0 or size > max_payload + 1_024 {
+        return Failed("nats: a message of an impossible size")
+      }
+      if buf.len() < after + size + 2 {
+        return none
+      }
+      let reply = if parts.len() == 4 { parts[2] } else { "" }
+      let sid = parts[1].to_int() ?? -1
+      return Parsed(M(parts[0], sid, reply, "".to_bytes(), buf.slice(after, after + size)), after + size + 2)
+    }
+    "HMSG" -> {
+      let parts = split_args(args)
+      if parts.len() != 4 and parts.len() != 5 {
+        return Failed("nats: an HMSG line that can't be read")
+      }
+      let hsize = parts[parts.len() - 2].to_int() ?? -1
+      let total = parts[parts.len() - 1].to_int() ?? -1
+      if hsize < 0 or total < hsize or total > max_payload + 65_536 {
+        return Failed("nats: a message of an impossible size")
+      }
+      if buf.len() < after + total + 2 {
+        return none
+      }
+      let reply = if parts.len() == 5 { parts[2] } else { "" }
+      let sid = parts[1].to_int() ?? -1
+      return Parsed(M(parts[0], sid, reply, buf.slice(after, after + hsize), buf.slice(after + hsize, after + total)), after + total + 2)
+    }
+    "PING" -> return Parsed(Ping, after)
+    "PONG" -> return Parsed(Pong, after)
+    "+OK" -> return Parsed(Ok, after)
+    "-ERR" -> return Parsed(Err(args), after)
+    "INFO" -> {
+      let info: Info? = json.decode(args)
+      match info {
+        some(i) -> return Parsed(Hello(i, args), after)
+        none -> Failed("nats: an INFO that can't be read")
+      }
+    }
+    _ -> Failed("nats: something the server sent that NATS doesn't have: {visible_subject(op)}")
+  }
+}
+
+private fn split_args(s: String) -> List[String] {
+  var out: List[String] = []
+  for p in s.split(" ") {
+    if p != "" {
+      out.push(p)
+    }
+  }
+  out
+}
+
+private fn find_crlf(b: Bytes, from: Int) -> Int {
+  var i = from
+  while i + 1 < b.len() {
+    if b.byte(i) == 13 and b.byte(i + 1) == 10 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// ================================================================ opening
+
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  // WebSocket, over either: NATS's bytes travel in frames.
+  Web(raw: Raw, frames: Frames)
+
+  fn send(self, data: Bytes) -> Bool {
+    match self {
+      Plain(c) -> c.write_bytes(data)
+      Secure(c) -> c.write_bytes(data)
+      Web(raw, f) -> raw.send(f.outgoing(data))
+    }
+  }
+
+  // The next bytes; none when the connection ended.
+  fn recv(self) -> Bytes? {
+    match self {
+      Plain(c) -> c.read_bytes()
+      Secure(c) -> c.read_bytes()
+      Web(raw, f) -> f.next(raw, -1) ?? none
+    }
+  }
+
+  // The same within `ms`: a failure when nothing came in time.
+  fn recv_within(self, ms: Int) -> Bytes?! {
+    match self {
+      Plain(c) -> c.read_bytes_within(ms)
+      Secure(c) -> c.read_bytes_within(ms)
+      Web(raw, f) -> f.next(raw, ms)
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Web(raw, f) -> raw.shut()
+    }
+  }
+}
+
+// ---------------------------------------------------------------- WebSocket
+
+// The connection under WebSocket's frames.
+enum Raw {
+  RawPlain(c: net.Conn)
+  RawSecure(c: tls.Conn)
+
+  fn send(self, data: Bytes) -> Bool {
+    match self {
+      RawPlain(c) -> c.write_bytes(data)
+      RawSecure(c) -> c.write_bytes(data)
+    }
+  }
+
+  fn recv(self) -> Bytes? {
+    match self {
+      RawPlain(c) -> c.read_bytes()
+      RawSecure(c) -> c.read_bytes()
+    }
+  }
+
+  fn recv_within(self, ms: Int) -> Bytes?! {
+    match self {
+      RawPlain(c) -> c.read_bytes_within(ms)
+      RawSecure(c) -> c.read_bytes_within(ms)
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      RawPlain(c) -> c.close()
+      RawSecure(c) -> c.close()
+    }
+  }
+}
+
+/*
+  WebSocket's framing (RFC 6455), as a client: what's sent is masked, in
+  binary frames; what comes is read frame by frame. One process reads and
+  another writes, as for the other links, so a ping from the server is
+  answered with the next write (the connection writes at least every
+  ping interval).
+*/
+type Frames {
+  // Bytes read but not yet a whole frame: always one value inside.
+  held: Channel[Bytes]
+  // Pings to answer.
+  pongs: Channel[Bytes]
+
+  // `data` as frames, after the pongs owed.
+  fn outgoing(self, data: Bytes) -> Bytes {
+    var out = "".to_bytes()
+    while true {
+      match self.pongs.receive_within(0) {
+        some(p) -> out = out + frame(10, p)
+        none -> break
+      }
+    }
+    out + frame(2, data)
+  }
+
+  /*
+    The next data, within `ms` (-1: as long as it takes); none when the
+    server closed. Pings are kept to answer, pongs skipped.
+  */
+  fn next(self, raw: Raw, ms: Int) -> Bytes?! {
+    var buf = self.held.receive() ?? "".to_bytes()
+    let deadline = time.now_ms() + ms
+    while true {
+      match unframe(buf) {
+        some(f) -> {
+          buf = buf.slice(f.size, buf.len())
+          match f.opcode {
+            // Close: the connection ends.
+            8 -> {
+              self.held.send(buf)
+              return none
+            }
+            9 -> self.pongs.send(f.payload)
+            10 -> {}
+            _ -> {
+              // Data (continued, text or binary): NATS's bytes, as they come.
+              if f.payload.len() > 0 {
+                self.held.send(buf)
+                return f.payload
+              }
+            }
+          }
+          continue
+        }
+        none -> {}
+      }
+      let got = if ms < 0 { raw.recv() } else {
+        let left = deadline - time.now_ms()
+        raw.recv_within(if left > 0 { left } else { 0 }) catch e {
+          self.held.send(buf)
+          return e
+        }
+      }
+      match got {
+        some(more) -> buf = buf + more
+        none -> {
+          self.held.send(buf)
+          return none
+        }
+      }
+    }
+  }
+}
+
+type WebFrame {
+  opcode: Int
+  payload: Bytes
+  // Bytes it took, header included.
+  size: Int
+}
+
+// A whole frame at the start of `b`, or none while it's still coming.
+private fn unframe(b: Bytes) -> WebFrame? {
+  if b.len() < 2 {
+    return none
+  }
+  let opcode = b.byte(0) & 15
+  let masked = (b.byte(1) & 128) != 0
+  var len = b.byte(1) & 127
+  var at = 2
+  if len == 126 {
+    if b.len() < 4 {
+      return none
+    }
+    len = b.byte(2) << 8 | b.byte(3)
+    at = 4
+  } else if len == 127 {
+    if b.len() < 10 {
+      return none
+    }
+    // Lengths past 2^62 don't happen: the top bits are dropped.
+    len = b.int64_be(2) & 0x3FFF_FFFF_FFFF_FFFF
+    at = 10
+  }
+  var key = "".to_bytes()
+  if masked {
+    if b.len() < at + 4 {
+      return none
+    }
+    key = b.slice(at, at + 4)
+    at += 4
+  }
+  if b.len() - at < len {
+    return none
+  }
+  var payload = b.slice(at, at + len)
+  if masked {
+    payload = masked_with(key, payload)
+  }
+  WebFrame(opcode, payload, at + len)
+}
+
+// One frame from the client: final, masked with a random key.
+private fn frame(opcode: Int, data: Bytes) -> Bytes {
+  let n = data.len()
+  var head: List[Int] = [128 | opcode]
+  if n < 126 {
+    head.push(128 | n)
+  } else if n < 65_536 {
+    head.push(128 | 126)
+    head.push(n >> 8)
+    head.push(n & 255)
+  } else {
+    head.push(128 | 127)
+    var shift = 56
+    while shift >= 0 {
+      head.push((n >> shift) & 255)
+      shift -= 8
+    }
+  }
+  let key = crypto.random_bytes(4)
+  (Bytes.from_list(head) ?? "".to_bytes()) + key + masked_with(key, data)
+}
+
+private fn masked_with(key: Bytes, data: Bytes) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..data.len() {
+    out.push(data.byte(i) ^ key.byte(i % 4))
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+// The HTTP request that turns the connection into a WebSocket, and its answer.
+private fn web_link(raw: Raw, s: Server, deadline: Int) -> Link! {
+  let key = base64.encode(crypto.random_bytes(16))
+  let host = if s.host.contains(":") { "[{s.host}]" } else { s.host }
+  let ask = "GET {s.path} HTTP/1.1\r\nHost: {host}:{s.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  // A server that went shows when reading its answer.
+  let _ = raw.send(ask.to_bytes())
+  var buf = "".to_bytes()
+  while true {
+    let end = buf.find("\r\n\r\n".to_bytes()) ?? -1
+    if end >= 0 {
+      let head = (buf.slice(0, end).to_string() ?? "").lower()
+      let lines = head.split("\r\n")
+      if not lines[0].starts_with("http/1.1 101") {
+        return Unavailable("nats: no WebSocket at {s.path}: the server answered {lines[0].upper()}")
+      }
+      let want = base64.encode(crypto.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes())).lower()
+      var accepted = false
+      for l in lines {
+        if l.starts_with("sec-websocket-accept:") and l.slice(21, l.len()).trim() == want {
+          accepted = true
+        }
+      }
+      if not accepted {
+        return Failed("nats: the server's WebSocket answer has the wrong Sec-WebSocket-Accept")
+      }
+      let held: Channel[Bytes] = channel(1)
+      held.send(buf.slice(end + 4, buf.len()))
+      return Web(raw, Frames(held, channel()))
+    }
+    let left = deadline - time.now_ms()
+    let got = raw.recv_within(if left > 0 { left } else { 0 }) catch e {
+      return Unavailable("nats: the server didn't answer in time while connecting", {"timeout": "yes"})
+    }
+    match got {
+      some(more) -> buf = buf + more
+      none -> return Unavailable("nats: the server closed the connection while connecting")
+    }
+  }
+}
+
+// A connection open and logged in, before its process starts.
+type Linked {
+  link: Link
+  info: Info
+  rest: Bytes
+}
+
+private fn open(cfg: Config) -> Conn! {
+  var servers = cfg.servers
+  if cfg.randomize {
+    servers = shuffled(servers)
+  }
+  var last = "no server"
+  var failure: Error? = none
+  var round = 0
+  while true {
+    for s in servers {
+      match link_up(cfg, s) {
+        ok(l) -> {
+          let box: Channel[Cmd] = channel()
+          spawn run(box, cfg, servers, l, s)
+          return Conn(box, l.info, cfg.inbox_prefix, cfg.timeout, none)
+        }
+        err(e) -> {
+          // A login refused, or a setting that can't work, is the same
+          // everywhere: no use trying the other servers.
+          match e.kind {
+            Unauthorized -> return e
+            Invalid -> return e
+            _ -> {
+              last = e.message
+              failure = e
+            }
+          }
+        }
+      }
+    }
+    round += 1
+    if not cfg.retry_on_failed_connect or (cfg.max_reconnects >= 0 and round > cfg.max_reconnects) {
+      // One server: what went wrong with it, as it is.
+      if servers.len() == 1 {
+        match failure {
+          some(e) -> return e
+          none -> {}
+        }
+      }
+      return Unavailable("nats: none of the {servers.len()} servers could be reached; the last said: {last}")
+    }
+    time.sleep(cfg.reconnect_wait)
+  }
+}
+
+private fn shuffled(list: List[Server]) -> List[Server] {
+  var out = list
+  var i = out.len() - 1
+  while i > 0 {
+    let j = math.random_int(0, i)
+    let t = out[i]
+    out[i] = out[j]
+    out[j] = t
+    i -= 1
+  }
+  out
+}
+
+// Connects to one server, with TLS when asked, and logs in.
+private fn link_up(cfg: Config, s: Server) -> Linked! {
+  let deadline = time.now_ms() + cfg.connect_timeout
+  let tcp = net.connect_within(s.host, s.port, cfg.connect_timeout) catch e {
+    return Unavailable("nats: {e.message}")
+  }
+  var link = Plain(tcp)
+  if s.web {
+    var raw = RawPlain(tcp)
+    if s.secure {
+      match upgrade(cfg, tcp, s, deadline)? {
+        Secure(c) -> raw = RawSecure(c)
+        _ -> {}
+      }
+    }
+    link = web_link(raw, s, deadline) catch e {
+      raw.shut()
+      return e
+    }
+  } else if s.secure and cfg.tls_first {
+    link = upgrade(cfg, tcp, s, deadline)?
+  }
+  let l = hello(cfg, link, tcp, s, deadline) catch e {
+    link.shut()
+    return e
+  }
+  l
+}
+
+private fn upgrade(cfg: Config, tcp: net.Conn, s: Server, deadline: Int) -> Link! {
+  let c = tls.upgrade_using(tcp, s.host, tls.Client(cfg.ca, cfg.cert, cfg.key, []), deadline) catch e {
+    tcp.close()
+    return Unavailable("nats: TLS: {e.message}")
+  }
+  Secure(c)
+}
+
+// INFO from the server, TLS if either side wants it, CONNECT, then a
+// PING whose PONG says the login worked.
+private fn hello(cfg: Config, first: Link, tcp: net.Conn, s: Server, deadline: Int) -> Linked! {
+  var link = first
+  var buf = "".to_bytes()
+  var at = 0
+  let greeting = next_item(link, buf, at, deadline)?
+  buf = greeting.buf
+  at = greeting.at
+  let info = match greeting.item {
+    Hello(i, text) -> i
+    _ -> return Failed("nats: the server didn't start with INFO: is it a NATS server?")
+  }
+
+  // Over WebSocket, TLS is wss://'s, from the start.
+  let wants_tls = (info.tls_required ?? false) and not s.web
+  if (s.secure or wants_tls) and not cfg.tls_first and not s.web {
+    match link {
+      Plain(c) -> {
+        if not (info.tls_available ?? false) and not wants_tls {
+          return Unavailable("nats: the server doesn't offer TLS")
+        }
+        link = upgrade(cfg, c, s, deadline)?
+        // Nothing read before TLS counts after it.
+        buf = "".to_bytes()
+        at = 0
+      }
+      _ -> {}
+    }
+  }
+  if s.secure == false and wants_tls == false and cfg.cert != "" {
+    return Invalid("nats: a client certificate needs TLS: use tls://")
+  }
+
+  let _ = link.send(("CONNECT " + connect_json(cfg, info) + "\r\nPING\r\n").to_bytes())
+  while true {
+    let r = next_item(link, buf, at, deadline)?
+    buf = r.buf
+    at = r.at
+    match r.item {
+      Pong -> return Linked(link, info, buf.slice(at, buf.len()))
+      Err(text) -> return server_error(unquote(text))
+      _ -> {}
+    }
+  }
+}
+
+type Next {
+  item: In
+  buf: Bytes
+  at: Int
+}
+
+// The next thing the server sent, while opening.
+private fn next_item(link: Link, start: Bytes, from: Int, deadline: Int) -> Next! {
+  var buf = start
+  var at = from
+  while true {
+    match parse(buf, at, 1_048_576)? {
+      some(p) -> return Next(p.item, buf, p.next)
+      none -> {}
+    }
+    let left = deadline - time.now_ms()
+    if left <= 0 {
+      return Unavailable("nats: the server didn't answer in time while connecting", {"timeout": "yes"})
+    }
+    let got = link.recv_within(left) catch e {
+      return Unavailable("nats: the server didn't answer in time while connecting", {"timeout": "yes"})
+    }
+    match got {
+      some(chunk) -> buf = buf + chunk
+      none -> return Unavailable("nats: the server closed the connection while connecting")
+    }
+  }
+}
+
+// CONNECT's options, as JSON.
+private fn connect_json(cfg: Config, info: Info) -> String {
+  var fields = [
+    "\"verbose\":{cfg.verbose}",
+    "\"pedantic\":{cfg.pedantic}",
+    "\"tls_required\":{info.tls_required ?? false}",
+    "\"lang\":\"binx\"",
+    "\"version\":\"0.1.0\"",
+    "\"protocol\":1",
+    "\"echo\":{cfg.echo}",
+    "\"headers\":true",
+    "\"no_responders\":true",
+  ]
+  if cfg.name != "" {
+    fields.push("\"name\":{json.encode(cfg.name)}")
+  }
+  if cfg.user != "" {
+    fields.push("\"user\":{json.encode(cfg.user)}")
+    fields.push("\"pass\":{json.encode(cfg.password)}")
+  }
+  if cfg.token != "" {
+    fields.push("\"auth_token\":{json.encode(cfg.token)}")
+  }
+  "\{" + fields.join(",") + "}"
+}
+
+// ================================================================ tracing
+
+/*
+  Reports each operation, with OpenTelemetry's attribute names: `start`
+  gets name/value pairs (messaging.system, messaging.operation.name,
+  messaging.destination.name) and returns a token; `end` gets the token,
+  and error.type and error.message if it failed. The observe package
+  makes spans of them.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+private fn trace_start(c: Conn, op: String, subject: String) -> String {
+  match c.tracer {
+    none -> ""
+    some(t) -> {
+      let start = t.start
+      start(["messaging.system", "nats", "messaging.operation.name", op, "messaging.destination.name", subject])
+    }
+  }
+}
+
+private fn trace_end(c: Conn, token: String, failure: String) {
+  match c.tracer {
+    none -> {}
+    some(t) -> {
+      var attrs: List[String] = []
+      if failure != "" {
+        attrs.push("error.type")
+        attrs.push("nats")
+        attrs.push("error.message")
+        attrs.push(failure)
+      }
+      let end = t.end
+      end(token, attrs)
+    }
+  }
+}
+
+// ================================================================ JetStream
+//
+// JetStream keeps messages. A stream stores what's published on its
+// subjects; a consumer reads them back and remembers which ones were
+// acknowledged. All of it goes through requests to the server's API
+// ($JS.API.*), with JSON both ways.
+
+type JetStream {
+  conn: Conn
+  // "$JS.API", "$JS.<domain>.API", or the prefix an account imports.
+  prefix: String
+  // How long each API request waits for its answer.
+  timeout_ms: Int
+
+  // The same JetStream, with another time limit for its requests.
+  fn with_timeout(self, ms: Int) -> JetStream {
+    JetStream(self.conn, self.prefix, ms)
+  }
+
+  // ---------------------------------------------- streams
+
+  // Creates a stream. Already there with the same settings: its
+  // information; with other settings: Conflict.
+  fn add_stream(self, cfg: StreamConfig) -> StreamInfo! {
+    check_name("stream", cfg.name)?
+    stream_info_of(api(self, "STREAM.CREATE.{cfg.name}", stream_json(cfg))?)
+  }
+
+  // Changes a stream's settings (not all can change: the server says which).
+  fn update_stream(self, cfg: StreamConfig) -> StreamInfo! {
+    check_name("stream", cfg.name)?
+    stream_info_of(api(self, "STREAM.UPDATE.{cfg.name}", stream_json(cfg))?)
+  }
+
+  // Creates the stream, or changes it to these settings.
+  fn create_or_update_stream(self, cfg: StreamConfig) -> StreamInfo! {
+    self.update_stream(cfg) catch NotFound {
+      return self.add_stream(cfg)
+    }
+  }
+
+  // Removes a stream, its messages and its consumers.
+  fn delete_stream(self, name: String) -> ! {
+    check_name("stream", name)?
+    let _r = api(self, "STREAM.DELETE.{name}", "")?
+  }
+
+  fn stream_info(self, name: String) -> StreamInfo! {
+    check_name("stream", name)?
+    stream_info_of(api(self, "STREAM.INFO.{name}", "")?)
+  }
+
+  // How many messages each subject matching `filter` has in the stream.
+  fn stream_subjects(self, name: String, filter: String) -> Map[String, Int]! {
+    check_name("stream", name)?
+    var out: Map[String, Int] = {}
+    var offset = 0
+    while true {
+      let body = obj().text("subjects_filter", filter).int("offset", offset).done()
+      let text = api(self, "STREAM.INFO.{name}", body)?
+      let page: WireSubjects? = json.decode(text)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent subjects this client can't read")
+      }
+      let counts = p.state.subjects ?? {}
+      for k in counts.keys() {
+        out[k] = counts[k] ?? 0
+      }
+      offset += counts.len()
+      if counts.len() == 0 or offset >= (p.total ?? 0) {
+        return out
+      }
+    }
+  }
+
+  // Every stream's name, or those storing `subject` ("" for all).
+  fn stream_names(self, subject: String) -> List[String]! {
+    var out: List[String] = []
+    while true {
+      let body = obj().int("offset", out.len()).text("subject", subject).done()
+      let page: WireNames? = json.decode(api(self, "STREAM.NAMES", body)?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent names this client can't read")
+      }
+      let names = p.streams ?? []
+      for n in names {
+        out.push(n)
+      }
+      if names.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  // Every stream, with its information.
+  fn streams(self) -> List[StreamInfo]! {
+    var out: List[StreamInfo] = []
+    while true {
+      let body = obj().int("offset", out.len()).done()
+      let page: WireStreamList? = json.decode(api(self, "STREAM.LIST", body)?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent a list this client can't read")
+      }
+      let infos = p.streams ?? []
+      for w in infos {
+        out.push(from_wire_info(w))
+      }
+      if infos.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  // Removes every message of a stream; how many went.
+  fn purge_stream(self, name: String) -> Int! {
+    self.purge(name, "", 0, 0)
+  }
+
+  // Removes messages: those on `subject` ("" for all), keeping the newest
+  // `keep` (0: none), or only those before sequence `before` (0: all).
+  fn purge(self, name: String, subject: String, keep: Int, before: Int) -> Int! {
+    check_name("stream", name)?
+    if keep > 0 and before > 0 {
+      return Invalid("nats: purge keeps the newest messages or removes those before a sequence, not both")
+    }
+    let body = obj().text("filter", subject).int("keep", keep).int("seq", before).done()
+    let r: WirePurge? = json.decode(api(self, "STREAM.PURGE.{name}", body)?)
+    (r ?? WirePurge(none, none)).purged ?? 0
+  }
+
+  // ---------------------------------------------- stored messages
+
+  // The message with this sequence.
+  fn get_msg(self, stream: String, seq: Int) -> StoredMsg! {
+    check_name("stream", stream)?
+    stored_of(api(self, "STREAM.MSG.GET.{stream}", obj().raw("seq", "{seq}").done())?)
+  }
+
+  // The newest message on `subject`.
+  fn get_last_msg(self, stream: String, subject: String) -> StoredMsg! {
+    check_name("stream", stream)?
+    stored_of(api(self, "STREAM.MSG.GET.{stream}", obj().text("last_by_subj", subject).done())?)
+  }
+
+  // The first message on `subject` at or after sequence `seq`.
+  fn get_next_msg(self, stream: String, seq: Int, subject: String) -> StoredMsg! {
+    check_name("stream", stream)?
+    stored_of(api(self, "STREAM.MSG.GET.{stream}", obj().raw("seq", "{seq}").text("next_by_subj", subject).done())?)
+  }
+
+  // Direct reads: answered by any server with a copy (the stream must
+  // allow_direct), faster, but may lag the leader by a moment.
+  fn direct_get(self, stream: String, seq: Int) -> StoredMsg! {
+    self.direct(stream, "", obj().raw("seq", "{seq}").done())
+  }
+
+  fn direct_get_last(self, stream: String, subject: String) -> StoredMsg! {
+    check_subject(subject, false)?
+    self.direct(stream, ".{subject}", "")
+  }
+
+  fn direct_get_next(self, stream: String, seq: Int, subject: String) -> StoredMsg! {
+    self.direct(stream, "", obj().raw("seq", "{seq}").text("next_by_subj", subject).done())
+  }
+
+  private fn direct(self, stream: String, last: String, body: String) -> StoredMsg! {
+    check_name("stream", stream)?
+    let m = self.conn.request("{self.prefix}.DIRECT.GET.{stream}{last}", body, self.timeout_ms) catch e {
+      if (e.fields["no_responders"] ?? "") == "yes" {
+        return as_error("Unavailable", "nats: no server answers direct reads of {stream} (does it allow_direct?)", {"no_responders": "yes"})
+      }
+      return e
+    }
+    direct_of(m)
+  }
+
+  // Removes one message. `erase`: overwrite its data on disk too.
+  fn delete_msg(self, stream: String, seq: Int, erase: Bool) -> ! {
+    check_name("stream", stream)?
+    let body = obj().raw("seq", "{seq}").raw("no_erase", if erase { "false" } else { "true" }).done()
+    let _r = api(self, "STREAM.MSG.DELETE.{stream}", body)?
+  }
+
+  // ---------------------------------------------- the account
+
+  // What the account uses and may use.
+  fn account_info(self) -> AccountInfo! {
+    let w: WireAccountInfo? = json.decode(api(self, "INFO", "")?)
+    let a = match w {
+      some(v) -> v
+      none -> return Failed("nats: JetStream sent account information this client can't read")
+    }
+    let l = a.limits ?? WireLimitsInfo(none, none, none, none, none, none, none, none)
+    let stats = a.api ?? WireApiStats(none, none)
+    AccountInfo(
+      memory: a.memory ?? 0,
+      storage: a.storage ?? 0,
+      reserved_memory: (a.reserved_memory ?? 0.0).to_int() ?? 0,
+      reserved_storage: (a.reserved_storage ?? 0.0).to_int() ?? 0,
+      streams: a.streams ?? 0,
+      consumers: a.consumers ?? 0,
+      domain: a.domain ?? "",
+      api_total: stats.total ?? 0,
+      api_errors: stats.errors ?? 0,
+      limits: AccountLimits(l.max_memory ?? -1, l.max_storage ?? -1, l.max_streams ?? -1, l.max_consumers ?? -1, l.max_ack_pending ?? -1, l.memory_max_stream_bytes ?? -1, l.storage_max_stream_bytes ?? -1, l.max_bytes_required ?? false),
+    )
+  }
+
+  // ---------------------------------------------- publishing
+
+  // Publishes and waits until a stream stored it.
+  fn publish(self, subject: String, text: String) -> PubAck! {
+    self.publish_msg(msg(subject, text))
+  }
+
+  fn publish_bytes(self, subject: String, data: Bytes) -> PubAck! {
+    self.publish_msg(msg_bytes(subject, data))
+  }
+
+  // With headers: an id against duplicates, the sequence expected before
+  // it, a time to live (see Msg.with_msg_id and the others).
+  fn publish_msg(self, m: Msg) -> PubAck! {
+    // A stream electing its leader has no one answering for a moment.
+    var tries = 0
+    while true {
+      tries += 1
+      let answer = self.conn.request_msg(m, self.timeout_ms) catch e {
+        if (e.fields["no_responders"] ?? "") == "yes" and tries < 3 {
+          time.sleep(250)
+          continue
+        }
+        if (e.fields["no_responders"] ?? "") == "yes" {
+          return as_error("Unavailable", "nats: no stream stores {visible_subject(m.subject)}", {"no_responders": "yes"})
+        }
+        return e
+      }
+      return pub_ack_of(answer.text())
+    }
+  }
+
+  // Publishes without waiting: the acknowledgement comes later, from
+  // `wait()`. For many messages at once.
+  fn publish_async(self, m: Msg) -> PubAckFuture {
+    let out: Channel[PubAck!] = channel(1)
+    spawn publish_in_background(self, m, out)
+    PubAckFuture(m.subject, out)
+  }
+
+  // ---------------------------------------------- consumers
+
+  // Creates a consumer. Already there with the same settings: its
+  // information; with other settings: Conflict.
+  fn add_consumer(self, stream: String, cfg: ConsumerConfig) -> ConsumerInfo! {
+    self.put_consumer(stream, cfg, "create")
+  }
+
+  // Changes a consumer's settings; NotFound if it isn't there.
+  fn update_consumer(self, stream: String, cfg: ConsumerConfig) -> ConsumerInfo! {
+    self.put_consumer(stream, cfg, "update")
+  }
+
+  fn create_or_update_consumer(self, stream: String, cfg: ConsumerConfig) -> ConsumerInfo! {
+    self.put_consumer(stream, cfg, "")
+  }
+
+  private fn put_consumer(self, stream: String, cfg: ConsumerConfig, action: String) -> ConsumerInfo! {
+    check_name("stream", stream)?
+    if cfg.durable and cfg.name == "" {
+      return Invalid("nats: a durable consumer needs a name")
+    }
+    var what = "CONSUMER.CREATE.{stream}"
+    if cfg.name != "" {
+      check_name("consumer", cfg.name)?
+      what = "{what}.{cfg.name}"
+      // One filter goes in the subject too: permissions can then allow
+      // consumers on some subjects only.
+      if cfg.filter_subjects.len() == 1 {
+        check_subject(cfg.filter_subjects[0], true)?
+        what = "{what}.{cfg.filter_subjects[0]}"
+      }
+    }
+    consumer_info_of(api(self, what, consumer_json(stream, cfg, action))?)
+  }
+
+  fn delete_consumer(self, stream: String, name: String) -> ! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    let _r = api(self, "CONSUMER.DELETE.{stream}.{name}", "")?
+  }
+
+  fn consumer_info(self, stream: String, name: String) -> ConsumerInfo! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    consumer_info_of(api(self, "CONSUMER.INFO.{stream}.{name}", "")?)
+  }
+
+  fn consumer_names(self, stream: String) -> List[String]! {
+    check_name("stream", stream)?
+    var out: List[String] = []
+    while true {
+      let page: WireNames? = json.decode(api(self, "CONSUMER.NAMES.{stream}", obj().int("offset", out.len()).done())?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent names this client can't read")
+      }
+      let names = p.consumers ?? []
+      for n in names {
+        out.push(n)
+      }
+      if names.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  fn consumers(self, stream: String) -> List[ConsumerInfo]! {
+    check_name("stream", stream)?
+    var out: List[ConsumerInfo] = []
+    while true {
+      let page: WireConsumerList? = json.decode(api(self, "CONSUMER.LIST.{stream}", obj().int("offset", out.len()).done())?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent a list this client can't read")
+      }
+      let infos = p.consumers ?? []
+      for w in infos {
+        out.push(from_wire_consumer_info(w))
+      }
+      if infos.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  // Stops sending until `until` (RFC 3339). Returns whether it's paused.
+  fn pause_consumer(self, stream: String, name: String, until: String) -> Bool! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    let r: WirePause? = json.decode(api(self, "CONSUMER.PAUSE.{stream}.{name}", obj().text("pause_until", until).done())?)
+    (r ?? WirePause(none, none, none)).paused ?? false
+  }
+
+  fn resume_consumer(self, stream: String, name: String) -> Bool! {
+    let paused = self.pause_consumer(stream, name, "")?
+    not paused
+  }
+
+  // Lets another client of a "pinned_client" group take over.
+  fn unpin_consumer(self, stream: String, name: String, group: String) -> ! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    let _r = api(self, "CONSUMER.UNPIN.{stream}.{name}", obj().text("group", group).done())?
+  }
+
+  // ---------------------------------------------- reading
+
+  // Up to `batch` messages, waiting at most `wait_ms` for them to come.
+  // Fewer (or none) when the time is up.
+  fn fetch(self, stream: String, consumer: String, batch: Int, wait_ms: Int) -> List[Msg]! {
+    self.fetch_with(stream, consumer, pull(batch, wait_ms))
+  }
+
+  // What's there now, up to `batch`, without waiting for more.
+  fn fetch_no_wait(self, stream: String, consumer: String, batch: Int) -> List[Msg]! {
+    var r = pull(batch, 0)
+    r.no_wait = true
+    self.fetch_with(stream, consumer, r)
+  }
+
+  fn fetch_with(self, stream: String, consumer: String, r: PullRequest) -> List[Msg]! {
+    check_name("stream", stream)?
+    check_name("consumer", consumer)?
+    if r.batch < 1 {
+      return Invalid("nats: a fetch asks for at least 1 message, got {r.batch}")
+    }
+    if not r.no_wait and r.expires_ms < 1 {
+      return Invalid("nats: a fetch waits at least 1 ms, got {r.expires_ms}")
+    }
+    let sub = self.conn.subscribe(self.conn.new_inbox())?
+    let subject = "{self.prefix}.CONSUMER.MSG.NEXT.{stream}.{consumer}"
+    self.conn.publish_msg(msg(subject, pull_json(r, "")).reply_to(sub.subject)) catch e {
+      sub.unsubscribe() catch e2 {}
+      return e
+    }
+    // The server answers when the time is up: wait a little longer.
+    let wait = if r.no_wait { self.timeout_ms } else { r.expires_ms + 1_000 }
+    let deadline = time.now_ms() + wait
+    var out: List[Msg] = []
+    while out.len() < r.batch {
+      let left = deadline - time.now_ms()
+      let got = sub.next_within(if left > 0 { left } else { 0 }) catch e {
+        break
+      }
+      match got {
+        some(m) -> {
+          let what = pull_status(m) catch e {
+            sub.unsubscribe() catch e2 {}
+            if out.len() > 0 {
+              return out
+            }
+            return e
+          }
+          if what == "done" {
+            break
+          }
+          if what == "data" {
+            out.push(m)
+          }
+        }
+        none -> break
+      }
+    }
+    sub.unsubscribe() catch e {}
+    out
+  }
+
+  // Reads continuously: messages come through Pull.next as the server has
+  // them, asked for ahead of time in batches.
+  fn consume(self, stream: String, consumer: String) -> Pull! {
+    self.consume_with(stream, consumer, consume_options())
+  }
+
+  fn consume_with(self, stream: String, consumer: String, o: ConsumeOptions) -> Pull! {
+    check_name("stream", stream)?
+    check_name("consumer", consumer)?
+    if o.batch < 1 {
+      return Invalid("nats: consume asks for at least 1 message at a time, got {o.batch}")
+    }
+    if o.heartbeat_ms < 1 or o.heartbeat_ms * 2 > o.expires_ms {
+      return Invalid("nats: consume's heartbeat must be at most half its expiry ({o.heartbeat_ms} and {o.expires_ms} ms)")
+    }
+    // The consumer must exist: a clear failure now, not silence later.
+    let _info = self.consumer_info(stream, consumer)?
+    let sub = self.conn.subscribe(self.conn.new_inbox())?
+    let out: Channel[Msg] = channel(o.batch)
+    let ended: Channel[String] = channel(1)
+    spawn pump(self, "{self.prefix}.CONSUMER.MSG.NEXT.{stream}.{consumer}", sub, o, out, ended)
+    Pull(out, ended, sub)
+  }
+
+  // ---------------------------------------------- key-value buckets
+
+  // Creates a bucket (Conflict if it exists with other settings).
+  /*
+    An ordered consumer: the stream's messages (or those its filters
+    pick), each once, in order, without acknowledgements. The client
+    makes it, and remakes it from where it was when something is lost (a
+    gap, a restarted server). For reading a stream through: replays,
+    caches, reports.
+  */
+  fn ordered_consumer(self, stream: String, o: OrderedConfig) -> Ordered! {
+    check_name("stream", stream)?
+    var c = ephemeral()
+    c.filter_subjects = o.filter_subjects
+    c.ack_policy = "none"
+    c.deliver_policy = o.deliver_policy
+    c.opt_start_seq = o.opt_start_seq
+    c.opt_start_time = o.opt_start_time
+    c.replay_policy = o.replay_policy
+    c.headers_only = o.headers_only
+    c.memory_storage = true
+    c.replicas = 1
+    c.max_deliver = 1
+    c.inactive_threshold_ms = o.inactive_threshold_ms
+    let out: Channel[Msg] = channel(256)
+    let ended: Channel[String] = channel(1)
+    let ready: Channel[Bool] = channel(1)
+    let stop: Channel[Bool] = channel(1)
+    let started: Channel[String!] = channel(1)
+    let each = fn(m: Msg, meta: MsgMeta) { out.send(m) }
+    let done = fn(why: String) {
+      ended.send(why)
+      out.close()
+    }
+    spawn ordered_run(OrderedRun(self, stream, c, o.max_resets, ready, stop, started), each, done)
+    // The process always says, first, whether it started.
+    let first: String! = started.receive() ?? Unavailable("nats: the ordered consumer ended before it started")
+    let _name = first?
+    Ordered(out, ready, ended, stop)
+  }
+
+  /*
+    A push consumer's messages: JetStream sends them to the consumer's
+    deliver subject, shared by the clients of its deliver group. Flow
+    control is answered and heartbeats are checked here: `alerts` says
+    when they stop coming (the consumer may be gone).
+  */
+  fn push_consume(self, stream: String, consumer: String) -> Push! {
+    let info = self.consumer_info(stream, consumer)?
+    let subject = info.config.deliver_subject
+    if subject == "" {
+      return Invalid("nats: {consumer} is a pull consumer: use fetch or consume")
+    }
+    let sub = self.conn.queue_subscribe(subject, info.config.deliver_group)?
+    let out: Channel[Msg] = channel(256)
+    let ended: Channel[String] = channel(1)
+    let alerts: Channel[String] = channel(1)
+    spawn push_pump(sub, info.config.idle_heartbeat_ms, out, ended, alerts)
+    Push(out, ended, alerts, sub)
+  }
+
+  fn create_key_value(self, cfg: KvConfig) -> KeyValue! {
+    let _info = self.add_stream(kv_stream(cfg)?)?
+    self.bind_kv(cfg.bucket)
+  }
+
+  fn update_key_value(self, cfg: KvConfig) -> KeyValue! {
+    let _info = self.update_stream(kv_stream(cfg)?)?
+    self.bind_kv(cfg.bucket)
+  }
+
+  fn create_or_update_key_value(self, cfg: KvConfig) -> KeyValue! {
+    let _info = self.create_or_update_stream(kv_stream(cfg)?)?
+    self.bind_kv(cfg.bucket)
+  }
+
+  // A bucket that exists; NotFound if it doesn't.
+  fn key_value(self, bucket: String) -> KeyValue! {
+    check_bucket(bucket)?
+    let _info = self.stream_info("KV_{bucket}") catch NotFound {
+      return NotFound("nats: no bucket {bucket}", {"bucket": bucket})
+    }
+    self.bind_kv(bucket)
+  }
+
+  private fn bind_kv(self, bucket: String) -> KeyValue {
+    KeyValue(self, bucket, "KV_{bucket}", "$KV.{bucket}.")
+  }
+
+  // Removes a bucket and all its keys.
+  fn delete_key_value(self, bucket: String) -> ! {
+    check_bucket(bucket)?
+    self.delete_stream("KV_{bucket}") catch NotFound {
+      return NotFound("nats: no bucket {bucket}", {"bucket": bucket})
+    }
+  }
+
+  // Every bucket's name.
+  fn key_value_names(self) -> List[String]! {
+    var out: List[String] = []
+    for name in self.stream_names("$KV.*.>")? {
+      if name.starts_with("KV_") {
+        out.push(name.slice(3, name.len()))
+      }
+    }
+    out
+  }
+
+  // Every bucket's status.
+  fn key_value_statuses(self) -> List[KvStatus]! {
+    var out: List[KvStatus] = []
+    for info in self.streams()? {
+      if info.config.name.starts_with("KV_") {
+        out.push(kv_status_of(info.config.name.slice(3, info.config.name.len()), info))
+      }
+    }
+    out
+  }
+
+  // ---------------------------------------------- object stores
+
+  fn create_object_store(self, cfg: ObjectStoreConfig) -> ObjectStore! {
+    let _info = self.add_stream(object_stream(cfg)?)?
+    ObjectStore(self, cfg.bucket, "OBJ_{cfg.bucket}")
+  }
+
+  fn update_object_store(self, cfg: ObjectStoreConfig) -> ObjectStore! {
+    let _info = self.update_stream(object_stream(cfg)?)?
+    ObjectStore(self, cfg.bucket, "OBJ_{cfg.bucket}")
+  }
+
+  fn create_or_update_object_store(self, cfg: ObjectStoreConfig) -> ObjectStore! {
+    let _info = self.create_or_update_stream(object_stream(cfg)?)?
+    ObjectStore(self, cfg.bucket, "OBJ_{cfg.bucket}")
+  }
+
+  // An object store that exists; NotFound if it doesn't.
+  fn object_store(self, bucket: String) -> ObjectStore! {
+    check_bucket(bucket)?
+    let _info = self.stream_info("OBJ_{bucket}") catch NotFound {
+      return NotFound("nats: no object store {bucket}", {"bucket": bucket})
+    }
+    ObjectStore(self, bucket, "OBJ_{bucket}")
+  }
+
+  fn delete_object_store(self, bucket: String) -> ! {
+    check_bucket(bucket)?
+    self.delete_stream("OBJ_{bucket}") catch NotFound {
+      return NotFound("nats: no object store {bucket}", {"bucket": bucket})
+    }
+  }
+
+  fn object_store_names(self) -> List[String]! {
+    var out: List[String] = []
+    for name in self.stream_names("$O.*.C.>")? {
+      if name.starts_with("OBJ_") {
+        out.push(name.slice(4, name.len()))
+      }
+    }
+    out
+  }
+
+  fn object_store_statuses(self) -> List[ObjectStoreStatus]! {
+    var out: List[ObjectStoreStatus] = []
+    for info in self.streams()? {
+      if info.config.name.starts_with("OBJ_") {
+        out.push(object_status_of(info.config.name.slice(4, info.config.name.len()), info))
+      }
+    }
+    out
+  }
+}
+
+private fn object_stream(c: ObjectStoreConfig) -> StreamConfig! {
+  check_bucket(c.bucket)?
+  var s = stream("OBJ_{c.bucket}", ["$O.{c.bucket}.C.>", "$O.{c.bucket}.M.>"])
+  s.description = c.description
+  s.max_age_ms = c.ttl_ms
+  s.max_bytes = c.max_bytes
+  s.storage = c.storage
+  s.replicas = c.replicas
+  s.placement = c.placement
+  s.discard = "new"
+  s.allow_rollup = true
+  s.allow_direct = true
+  s.metadata = c.metadata
+  if c.compression {
+    s.compression = "s2"
+  }
+  s
+}
+
+// A publish under way.
+type PubAckFuture {
+  subject: String
+  result: Channel[PubAck!]
+
+  // Waits for the stream's acknowledgement.
+  fn wait(self) -> PubAck! {
+    // The publishing process always answers.
+    let r: PubAck! = self.result.receive() ?? Failed("nats: the publish on {self.subject} ended without an answer")
+    r
+  }
+}
+
+private fn publish_in_background(js: JetStream, m: Msg, out: Channel[PubAck!]) {
+  out.send(js.publish_msg(m))
+}
+
+private fn pub_ack_of(text: String) -> PubAck! {
+  let reply: ApiReply? = json.decode(text)
+  match (reply ?? ApiReply(none)).error {
+    some(err) -> return api_error(err)
+    none -> {}
+  }
+  let w: WirePubAck? = json.decode(text)
+  let a = match w {
+    some(v) -> v
+    none -> return Failed("nats: an acknowledgement this client can't read: {visible(first_chars(text, 200))}")
+  }
+  PubAck(a.stream, a.seq ?? 0, a.duplicate ?? false, a.domain ?? "", a.val ?? "")
+}
+
+type WireSubjectState {
+  subjects: Map[String, Int]?
+}
+
+type WireSubjects {
+  total: Int?
+  state: WireSubjectState
+}
+
+// JetStream on this connection, in the account's own domain.
+fn jetstream(conn: Conn) -> JetStream {
+  JetStream(conn, "$JS.API", 5_000)
+}
+
+// JetStream in another domain (a leaf node's, for example).
+fn jetstream_domain(conn: Conn, domain: String) -> JetStream {
+  JetStream(conn, "$JS.{domain}.API", 5_000)
+}
+
+// JetStream through an API another account exports under `prefix`.
+fn jetstream_prefix(conn: Conn, prefix: String) -> JetStream {
+  var p = prefix
+  while p.ends_with(".") {
+    p = p.slice(0, p.len() - 1)
+  }
+  JetStream(conn, p, 5_000)
+}
+
+// ------------------------------------------------ writing JSON
+
+// A JSON object written field by field. A setting left at its default
+// isn't sent, so the server applies its own default.
+type Obj {
+  parts: List[String]
+
+  fn text(self, key: String, value: String) -> Obj {
+    if value == "" {
+      return self
+    }
+    self.raw(key, json.encode(value))
+  }
+
+  fn int(self, key: String, value: Int) -> Obj {
+    if value == 0 {
+      return self
+    }
+    self.raw(key, "{value}")
+  }
+
+  fn flag(self, key: String, value: Bool) -> Obj {
+    if not value {
+      return self
+    }
+    self.raw(key, "true")
+  }
+
+  fn texts(self, key: String, values: List[String]) -> Obj {
+    if values.len() == 0 {
+      return self
+    }
+    self.raw(key, json.encode(values))
+  }
+
+  fn ints(self, key: String, values: List[Int]) -> Obj {
+    if values.len() == 0 {
+      return self
+    }
+    self.raw(key, json.encode(values))
+  }
+
+  fn pairs(self, key: String, values: Map[String, String]) -> Obj {
+    if values.len() == 0 {
+      return self
+    }
+    self.raw(key, json.encode(values))
+  }
+
+  fn inner(self, key: String, o: Obj) -> Obj {
+    if o.parts.len() == 0 {
+      return self
+    }
+    self.raw(key, o.done())
+  }
+
+  fn raw(self, key: String, value: String) -> Obj {
+    var parts = self.parts
+    parts.push("{json.encode(key)}:{value}")
+    Obj(parts)
+  }
+
+  fn done(self) -> String {
+    "\{" + self.parts.join(",") + "}"
+  }
+}
+
+private fn obj() -> Obj {
+  Obj([])
+}
+
+// ------------------------------------------------ asking the API
+
+type ApiErr {
+  code: Int
+  err_code: Int?
+  description: String?
+}
+
+type ApiReply {
+  error: ApiErr?
+}
+
+// Sends one API request; its answer's JSON, or the failure it describes.
+private fn api(js: JetStream, what: String, body: String) -> String! {
+  let m = js.conn.request("{js.prefix}.{what}", body, js.timeout_ms) catch e {
+    if (e.fields["no_responders"] ?? "") == "yes" {
+      return as_error("Unavailable", "nats: JetStream isn't enabled for this account, or no server answers", {"no_responders": "yes"})
+    }
+    return e
+  }
+  let text = m.text()
+  let reply: ApiReply? = json.decode(text)
+  match reply {
+    some(r) -> match r.error {
+      some(err) -> return api_error(err)
+      none -> text
+    }
+    none -> return Failed("nats: JetStream answered something that isn't JSON: {visible(first_chars(text, 200))}")
+  }
+}
+
+// What the server's error means: its kind, and its codes as fields.
+private fn api_error(e: ApiErr) -> Error {
+  let code = e.err_code ?? 0
+  let text = e.description ?? "error {e.code}"
+  let fields = {"code": "{e.code}", "err_code": "{code}"}
+  let message = "nats: JetStream: {text}"
+  // Already there, or not the sequence it should follow.
+  let conflicts = [10058, 10013, 10148, 10060, 10070, 10071, 10164]
+  // 10149: the consumer to update doesn't exist.
+  if e.code == 404 or code == 10149 {
+    return as_error("NotFound", message, fields)
+  }
+  if e.code == 409 or contains_int(conflicts, code) {
+    return as_error("Conflict", message, fields)
+  }
+  if e.code == 503 {
+    return as_error("Unavailable", message, fields)
+  }
+  if e.code == 401 or e.code == 403 {
+    return as_error("Forbidden", message, fields)
+  }
+  if e.code == 400 {
+    return as_error("Invalid", message, fields)
+  }
+  as_error("Failed", message, fields)
+}
+
+private fn first_chars(text: String, n: Int) -> String {
+  if text.len() <= n { text } else { text.slice(0, n) }
+}
+
+private fn is_not_found(e: Error) -> Bool {
+  match e.kind {
+    NotFound -> true
+    _ -> false
+  }
+}
+
+private fn contains_int(xs: List[Int], x: Int) -> Bool {
+  for v in xs {
+    if v == x {
+      return true
+    }
+  }
+  false
+}
+
+// Stream and consumer names go into subjects: no dots, spaces or wildcards.
+private fn check_name(what: String, name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: a {what} needs a name")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    // . * > space, and control characters
+    if b == 46 or b == 42 or b == 62 or b <= 32 or b == 127 or b == 47 or b == 92 {
+      return Invalid("nats: a {what} name can't contain dots, spaces, slashes or wildcards: {visible_subject(name)}")
+    }
+  }
+}
+
+// ------------------------------------------------ stream settings
+
+// Where a stream's copies live in a cluster.
+type Placement {
+  cluster: String
+  tags: List[String]
+}
+
+// Another stream this one copies from (a mirror or a source).
+type StreamSource {
+  name: String
+  // Start at this sequence, or at this time (RFC 3339); 0 and "": the start.
+  start_seq: Int
+  start_time: String
+  // Only subjects that match (sources).
+  filter_subject: String
+  // A stream in another domain or account: its API prefix and the subject
+  // its messages are delivered to.
+  external_api: String
+  external_deliver: String
+}
+
+// Republishes each stored message on another subject.
+type Republish {
+  src: String
+  dest: String
+  headers_only: Bool
+}
+
+// Rewrites subjects as messages are stored.
+type SubjectTransform {
+  src: String
+  dest: String
+}
+
+type StreamConfig {
+  name: String
+  description: String
+  subjects: List[String]
+  // "limits" (keep until a limit), "interest" (until every consumer has
+  // it) or "workqueue" (until one consumer acknowledges it).
+  retention: String
+  // -1: no limit.
+  max_consumers: Int
+  max_msgs: Int
+  max_bytes: Int
+  // 0: forever.
+  max_age_ms: Int
+  max_msgs_per_subject: Int
+  max_msg_size: Int
+  // At a limit: "old" removes the oldest, "new" refuses new messages.
+  discard: String
+  discard_new_per_subject: Bool
+  // "file" or "memory".
+  storage: String
+  replicas: Int
+  // Publishing gets no acknowledgement.
+  no_ack: Bool
+  // Messages with the same Nats-Msg-Id within this time are stored once.
+  duplicate_window_ms: Int
+  placement: Placement
+  mirror: StreamSource?
+  sources: List[StreamSource]
+  // No more changes, ever: no new messages, no deletes.
+  sealed: Bool
+  deny_delete: Bool
+  deny_purge: Bool
+  // A message with the header Nats-Rollup replaces what came before it.
+  allow_rollup: Bool
+  // Any server with a copy may answer direct reads, not only the leader.
+  allow_direct: Bool
+  mirror_direct: Bool
+  // "none" or "s2".
+  compression: String
+  first_seq: Int
+  republish: Republish?
+  subject_transform: SubjectTransform?
+  // Defaults for the stream's consumers.
+  consumer_inactive_threshold_ms: Int
+  consumer_max_ack_pending: Int
+  metadata: Map[String, String]
+  // Messages may carry their own time to live (header Nats-TTL).
+  allow_msg_ttl: Bool
+  // A marker is left when the last message of a subject goes because of
+  // its age: kept this long.
+  subject_delete_marker_ttl_ms: Int
+  // Batches stored all or nothing (header Nats-Batch-Id).
+  allow_atomic: Bool
+  // Counters: the header Nats-Incr adds to the subject's total.
+  allow_msg_counter: Bool
+  // Messages published to run later (header Nats-Schedule).
+  allow_msg_schedules: Bool
+}
+
+// A stream's settings, with the server's defaults: keeps messages until a
+// limit, on disk, one copy, no limits.
+fn stream(name: String, subjects: List[String]) -> StreamConfig {
+  StreamConfig(
+    name: name,
+    description: "",
+    subjects: subjects,
+    retention: "limits",
+    max_consumers: -1,
+    max_msgs: -1,
+    max_bytes: -1,
+    max_age_ms: 0,
+    max_msgs_per_subject: -1,
+    max_msg_size: -1,
+    discard: "old",
+    discard_new_per_subject: false,
+    storage: "file",
+    replicas: 1,
+    no_ack: false,
+    duplicate_window_ms: 0,
+    placement: Placement("", []),
+    mirror: none,
+    sources: [],
+    sealed: false,
+    deny_delete: false,
+    deny_purge: false,
+    allow_rollup: false,
+    allow_direct: false,
+    mirror_direct: false,
+    compression: "",
+    first_seq: 0,
+    republish: none,
+    subject_transform: none,
+    consumer_inactive_threshold_ms: 0,
+    consumer_max_ack_pending: 0,
+    metadata: {},
+    allow_msg_ttl: false,
+    subject_delete_marker_ttl_ms: 0,
+    allow_atomic: false,
+    allow_msg_counter: false,
+    allow_msg_schedules: false,
+  )
+}
+
+// A source to copy from: the whole stream, from its start.
+fn source(name: String) -> StreamSource {
+  StreamSource(name, 0, "", "", "", "")
+}
+
+private fn ns(ms: Int) -> Int {
+  ms * 1_000_000
+}
+
+private fn ms_of(ns: Int) -> Int {
+  ns / 1_000_000
+}
+
+private fn source_json(s: StreamSource) -> Obj {
+  obj()
+    .text("name", s.name)
+    .int("opt_start_seq", s.start_seq)
+    .text("opt_start_time", s.start_time)
+    .text("filter_subject", s.filter_subject)
+    .inner("external", obj().text("api", s.external_api).text("deliver", s.external_deliver))
+}
+
+private fn stream_json(c: StreamConfig) -> String {
+  var sources: List[String] = []
+  for s in c.sources {
+    sources.push(source_json(s).done())
+  }
+  var o = obj()
+    .text("name", c.name)
+    .text("description", c.description)
+    .texts("subjects", c.subjects)
+    .text("retention", c.retention)
+    .int("max_consumers", c.max_consumers)
+    .int("max_msgs", c.max_msgs)
+    .int("max_bytes", c.max_bytes)
+    .raw("max_age", "{ns(c.max_age_ms)}")
+    .int("max_msgs_per_subject", c.max_msgs_per_subject)
+    .int("max_msg_size", c.max_msg_size)
+    .text("discard", c.discard)
+    .flag("discard_new_per_subject", c.discard_new_per_subject)
+    .text("storage", c.storage)
+    .raw("num_replicas", "{c.replicas}")
+    .flag("no_ack", c.no_ack)
+    .int("duplicate_window", ns(c.duplicate_window_ms))
+    .inner("placement", obj().text("cluster", c.placement.cluster).texts("tags", c.placement.tags))
+    .flag("sealed", c.sealed)
+    .flag("deny_delete", c.deny_delete)
+    .flag("deny_purge", c.deny_purge)
+    .flag("allow_rollup_hdrs", c.allow_rollup)
+    .flag("allow_direct", c.allow_direct)
+    .flag("mirror_direct", c.mirror_direct)
+    .text("compression", c.compression)
+    .int("first_seq", c.first_seq)
+    .inner("consumer_limits", obj().int("inactive_threshold", ns(c.consumer_inactive_threshold_ms)).int("max_ack_pending", c.consumer_max_ack_pending))
+    .pairs("metadata", c.metadata)
+    .flag("allow_msg_ttl", c.allow_msg_ttl)
+    .int("subject_delete_marker_ttl", ns(c.subject_delete_marker_ttl_ms))
+    .flag("allow_atomic", c.allow_atomic)
+    .flag("allow_msg_counter", c.allow_msg_counter)
+    .flag("allow_msg_schedules", c.allow_msg_schedules)
+  if sources.len() > 0 {
+    o = o.raw("sources", "[" + sources.join(",") + "]")
+  }
+  match c.mirror {
+    some(m) -> o = o.inner("mirror", source_json(m))
+    none -> {}
+  }
+  match c.republish {
+    some(r) -> o = o.inner("republish", obj().text("src", r.src).text("dest", r.dest).flag("headers_only", r.headers_only))
+    none -> {}
+  }
+  match c.subject_transform {
+    some(t) -> o = o.inner("subject_transform", obj().text("src", t.src).text("dest", t.dest))
+    none -> {}
+  }
+  o.done()
+}
+
+// ------------------------------------------------ what the server says about a stream
+
+type WireExternal {
+  api: String?
+  deliver: String?
+}
+
+type WireSource {
+  name: String
+  opt_start_seq: Int?
+  opt_start_time: String?
+  filter_subject: String?
+  external: WireExternal?
+}
+
+type WirePlacement {
+  cluster: String?
+  tags: List[String]?
+}
+
+type WireRepublish {
+  src: String?
+  dest: String?
+  headers_only: Bool?
+}
+
+type WireTransform {
+  src: String?
+  dest: String?
+}
+
+type WireLimits {
+  inactive_threshold: Int?
+  max_ack_pending: Int?
+}
+
+type WireStreamConfig {
+  name: String
+  description: String?
+  subjects: List[String]?
+  retention: String?
+  max_consumers: Int?
+  max_msgs: Int?
+  max_bytes: Int?
+  max_age: Int?
+  max_msgs_per_subject: Int?
+  max_msg_size: Int?
+  discard: String?
+  discard_new_per_subject: Bool?
+  storage: String?
+  num_replicas: Int?
+  no_ack: Bool?
+  duplicate_window: Int?
+  placement: WirePlacement?
+  mirror: WireSource?
+  sources: List[WireSource]?
+  sealed: Bool?
+  deny_delete: Bool?
+  deny_purge: Bool?
+  allow_rollup_hdrs: Bool?
+  allow_direct: Bool?
+  mirror_direct: Bool?
+  compression: String?
+  first_seq: Int?
+  republish: WireRepublish?
+  subject_transform: WireTransform?
+  consumer_limits: WireLimits?
+  metadata: Map[String, String]?
+  allow_msg_ttl: Bool?
+  subject_delete_marker_ttl: Int?
+  allow_atomic: Bool?
+  allow_msg_counter: Bool?
+  allow_msg_schedules: Bool?
+}
+
+private fn from_wire_source(w: WireSource) -> StreamSource {
+  let ext = w.external ?? WireExternal(none, none)
+  StreamSource(w.name, w.opt_start_seq ?? 0, w.opt_start_time ?? "", w.filter_subject ?? "", ext.api ?? "", ext.deliver ?? "")
+}
+
+private fn from_wire_stream(w: WireStreamConfig) -> StreamConfig {
+  let place = w.placement ?? WirePlacement(none, none)
+  let limits = w.consumer_limits ?? WireLimits(none, none)
+  var sources: List[StreamSource] = []
+  for s in w.sources ?? [] {
+    sources.push(from_wire_source(s))
+  }
+  var mirror: StreamSource? = none
+  match w.mirror {
+    some(m) -> mirror = from_wire_source(m)
+    none -> {}
+  }
+  var republish: Republish? = none
+  match w.republish {
+    some(r) -> republish = Republish(r.src ?? "", r.dest ?? "", r.headers_only ?? false)
+    none -> {}
+  }
+  var transform: SubjectTransform? = none
+  match w.subject_transform {
+    some(t) -> transform = SubjectTransform(t.src ?? "", t.dest ?? "")
+    none -> {}
+  }
+  StreamConfig(
+    name: w.name,
+    description: w.description ?? "",
+    subjects: w.subjects ?? [],
+    retention: w.retention ?? "limits",
+    max_consumers: w.max_consumers ?? -1,
+    max_msgs: w.max_msgs ?? -1,
+    max_bytes: w.max_bytes ?? -1,
+    max_age_ms: ms_of(w.max_age ?? 0),
+    max_msgs_per_subject: w.max_msgs_per_subject ?? -1,
+    max_msg_size: w.max_msg_size ?? -1,
+    discard: w.discard ?? "old",
+    discard_new_per_subject: w.discard_new_per_subject ?? false,
+    storage: w.storage ?? "file",
+    replicas: w.num_replicas ?? 1,
+    no_ack: w.no_ack ?? false,
+    duplicate_window_ms: ms_of(w.duplicate_window ?? 0),
+    placement: Placement(place.cluster ?? "", place.tags ?? []),
+    mirror: mirror,
+    sources: sources,
+    sealed: w.sealed ?? false,
+    deny_delete: w.deny_delete ?? false,
+    deny_purge: w.deny_purge ?? false,
+    allow_rollup: w.allow_rollup_hdrs ?? false,
+    allow_direct: w.allow_direct ?? false,
+    mirror_direct: w.mirror_direct ?? false,
+    compression: w.compression ?? "none",
+    first_seq: w.first_seq ?? 0,
+    republish: republish,
+    subject_transform: transform,
+    consumer_inactive_threshold_ms: ms_of(limits.inactive_threshold ?? 0),
+    consumer_max_ack_pending: limits.max_ack_pending ?? 0,
+    metadata: w.metadata ?? {},
+    allow_msg_ttl: w.allow_msg_ttl ?? false,
+    subject_delete_marker_ttl_ms: ms_of(w.subject_delete_marker_ttl ?? 0),
+    allow_atomic: w.allow_atomic ?? false,
+    allow_msg_counter: w.allow_msg_counter ?? false,
+    allow_msg_schedules: w.allow_msg_schedules ?? false,
+  )
+}
+
+type WireStreamState {
+  messages: Int
+  bytes: Int
+  first_seq: Int
+  first_ts: String?
+  last_seq: Int
+  last_ts: String?
+  num_subjects: Int?
+  num_deleted: Int?
+  consumer_count: Int?
+}
+
+type WirePeer {
+  name: String
+  current: Bool?
+  offline: Bool?
+  active: Int?
+  lag: Int?
+}
+
+type WireCluster {
+  name: String?
+  leader: String?
+  replicas: List[WirePeer]?
+}
+
+type WireSourceInfo {
+  name: String
+  lag: Int?
+  active: Int?
+}
+
+type WireStreamInfo {
+  config: WireStreamConfig
+  created: String?
+  state: WireStreamState
+  cluster: WireCluster?
+  mirror: WireSourceInfo?
+  sources: List[WireSourceInfo]?
+}
+
+type StreamState {
+  messages: Int
+  bytes: Int
+  first_seq: Int
+  // RFC 3339.
+  first_time: String
+  last_seq: Int
+  last_time: String
+  // How many different subjects, and how many messages were deleted
+  // between the first and the last.
+  subjects: Int
+  deleted: Int
+  consumers: Int
+}
+
+type PeerInfo {
+  name: String
+  current: Bool
+  offline: Bool
+  // Since it was last heard from.
+  active_ms: Int
+  // How many operations it is behind.
+  lag: Int
+}
+
+type ClusterInfo {
+  name: String
+  leader: String
+  replicas: List[PeerInfo]
+}
+
+// A mirror's or a source's progress.
+type SourceInfo {
+  name: String
+  lag: Int
+  active_ms: Int
+}
+
+type StreamInfo {
+  config: StreamConfig
+  created: String
+  state: StreamState
+  cluster: ClusterInfo
+  mirror: SourceInfo?
+  sources: List[SourceInfo]
+}
+
+private fn from_wire_cluster(c: WireCluster?) -> ClusterInfo {
+  let w = c ?? WireCluster(none, none, none)
+  var peers: List[PeerInfo] = []
+  for p in w.replicas ?? [] {
+    peers.push(PeerInfo(p.name, p.current ?? false, p.offline ?? false, ms_of(p.active ?? 0), p.lag ?? 0))
+  }
+  ClusterInfo(w.name ?? "", w.leader ?? "", peers)
+}
+
+private fn from_wire_source_info(s: WireSourceInfo) -> SourceInfo {
+  SourceInfo(s.name, s.lag ?? 0, ms_of(s.active ?? 0))
+}
+
+private fn from_wire_info(w: WireStreamInfo) -> StreamInfo {
+  let st = w.state
+  let state = StreamState(st.messages, st.bytes, st.first_seq, st.first_ts ?? "", st.last_seq, st.last_ts ?? "", st.num_subjects ?? 0, st.num_deleted ?? 0, st.consumer_count ?? 0)
+  var mirror: SourceInfo? = none
+  match w.mirror {
+    some(m) -> mirror = from_wire_source_info(m)
+    none -> {}
+  }
+  var sources: List[SourceInfo] = []
+  for s in w.sources ?? [] {
+    sources.push(from_wire_source_info(s))
+  }
+  StreamInfo(from_wire_stream(w.config), w.created ?? "", state, from_wire_cluster(w.cluster), mirror, sources)
+}
+
+private fn stream_info_of(text: String) -> StreamInfo! {
+  let w: WireStreamInfo? = json.decode(text)
+  match w {
+    some(info) -> from_wire_info(info)
+    none -> return Failed("nats: JetStream sent stream information this client can't read")
+  }
+}
+
+// ------------------------------------------------ what publishing gives back
+
+// The server stored the message.
+type PubAck {
+  stream: String
+  seq: Int
+  // Already stored: the same Nats-Msg-Id within the stream's window.
+  duplicate: Bool
+  domain: String
+  // A counter's new total (streams that allow counters).
+  value: String
+}
+
+type WirePubAck {
+  stream: String
+  seq: Int?
+  duplicate: Bool?
+  domain: String?
+  val: String?
+}
+
+// ------------------------------------------------ messages read from a stream
+
+// A message as the stream stored it.
+type StoredMsg {
+  subject: String
+  seq: Int
+  data: Bytes
+  headers: Map[String, List[String]]
+  // RFC 3339, when it was stored.
+  time: String
+
+  fn text(self) -> String {
+    self.data.to_string() ?? ""
+  }
+
+  fn header_value(self, name: String) -> String? {
+    first_header(self.headers, name)
+  }
+}
+
+type WireStored {
+  subject: String
+  seq: Int
+  hdrs: String?
+  data: String?
+  time: String?
+}
+
+type WireStoredReply {
+  message: WireStored
+}
+
+private fn first_header(headers: Map[String, List[String]], name: String) -> String? {
+  let lower = name.lower()
+  for k in headers.keys() {
+    if k.lower() == lower {
+      let values = headers[k] ?? []
+      if values.len() > 0 {
+        return values[0]
+      }
+    }
+  }
+  none
+}
+
+private fn stored_of(text: String) -> StoredMsg! {
+  let w: WireStoredReply? = json.decode(text)
+  let m = match w {
+    some(r) -> r.message
+    none -> return Failed("nats: JetStream sent a stored message this client can't read")
+  }
+  let data = match base64.decode(m.data ?? "") {
+    some(v) -> v
+    none -> return Failed("nats: a stored message whose data isn't base64")
+  }
+  var headers: Map[String, List[String]] = {}
+  let h = m.hdrs ?? ""
+  if h != "" {
+    let raw = match base64.decode(h) {
+      some(v) -> v
+      none -> return Failed("nats: a stored message whose headers aren't base64")
+    }
+    headers = decode_headers(raw)?.headers
+  }
+  StoredMsg(m.subject, m.seq, data, headers, m.time ?? "")
+}
+
+// A direct read's answer: the message itself, its place in the headers.
+private fn direct_of(m: Msg) -> StoredMsg! {
+  if m.status == 404 {
+    return NotFound("nats: JetStream: no message found", {"code": "404"})
+  }
+  if m.status != 0 {
+    return Failed("nats: JetStream: {m.status} {m.description}", {"code": "{m.status}"})
+  }
+  let subject = match first_header(m.headers, "Nats-Subject") {
+    some(v) -> v
+    none -> return Failed("nats: a direct read without Nats-Subject")
+  }
+  let seq = match (first_header(m.headers, "Nats-Sequence") ?? "").to_int() {
+    some(v) -> v
+    none -> return Failed("nats: a direct read without Nats-Sequence")
+  }
+  let when = first_header(m.headers, "Nats-Time-Stamp") ?? ""
+  var headers: Map[String, List[String]] = {}
+  for k in m.headers.keys() {
+    let lower = k.lower()
+    if lower != "nats-stream" and lower != "nats-subject" and lower != "nats-sequence" and lower != "nats-time-stamp" and lower != "nats-num-pending" and lower != "nats-last-sequence" {
+      headers[k] = m.headers[k] ?? []
+    }
+  }
+  StoredMsg(subject, seq, m.data, headers, when)
+}
+
+// ------------------------------------------------ the account
+
+type AccountLimits {
+  // -1: no limit.
+  max_memory: Int
+  max_storage: Int
+  max_streams: Int
+  max_consumers: Int
+  max_ack_pending: Int
+  memory_max_stream_bytes: Int
+  storage_max_stream_bytes: Int
+  max_bytes_required: Bool
+}
+
+type AccountInfo {
+  // Bytes used.
+  memory: Int
+  storage: Int
+  reserved_memory: Int
+  reserved_storage: Int
+  streams: Int
+  consumers: Int
+  domain: String
+  // API requests answered, and how many were errors.
+  api_total: Int
+  api_errors: Int
+  limits: AccountLimits
+}
+
+type WireLimitsInfo {
+  max_memory: Int?
+  max_storage: Int?
+  max_streams: Int?
+  max_consumers: Int?
+  max_ack_pending: Int?
+  memory_max_stream_bytes: Int?
+  storage_max_stream_bytes: Int?
+  max_bytes_required: Bool?
+}
+
+type WireApiStats {
+  total: Int?
+  errors: Int?
+}
+
+type WireAccountInfo {
+  memory: Int?
+  storage: Int?
+  // Floats: NATS 2.10 can send -2 as an unsigned number (18446744073709551614).
+  reserved_memory: Float?
+  reserved_storage: Float?
+  streams: Int?
+  consumers: Int?
+  domain: String?
+  api: WireApiStats?
+  limits: WireLimitsInfo?
+}
+
+// ------------------------------------------------ lists, a page at a time
+
+type WireNames {
+  total: Int
+  offset: Int?
+  limit: Int?
+  streams: List[String]?
+  consumers: List[String]?
+}
+
+type WireStreamList {
+  total: Int
+  offset: Int?
+  limit: Int?
+  streams: List[WireStreamInfo]?
+}
+
+type WirePurge {
+  success: Bool?
+  purged: Int?
+}
+
+type WireSuccess {
+  success: Bool?
+}
+
+// ------------------------------------------------ consumer settings
+
+type ConsumerConfig {
+  // "" for an ephemeral consumer the server names.
+  name: String
+  // Kept when no one reads from it (else removed after
+  // inactive_threshold_ms).
+  durable: Bool
+  description: String
+  // Where it starts: "all", "last", "new", "by_start_sequence",
+  // "by_start_time" or "last_per_subject".
+  deliver_policy: String
+  opt_start_seq: Int
+  // RFC 3339.
+  opt_start_time: String
+  // "explicit" (each message), "all" (one ack for all before it) or "none".
+  ack_policy: String
+  // How long it waits for an ack before sending again.
+  ack_wait_ms: Int
+  // How many times a message is sent at most (-1: no limit).
+  max_deliver: Int
+  // Waits between sends of the same message, instead of ack_wait_ms.
+  backoff_ms: List[Int]
+  // Only messages on these subjects.
+  filter_subjects: List[String]
+  // "instant", or "original" (at the pace they were stored).
+  replay_policy: String
+  rate_limit_bps: Int
+  // A percentage of acks reported as advisories, like "100%".
+  sample_freq: String
+  // Pull requests waiting at once.
+  max_waiting: Int
+  // Messages sent and not acknowledged yet (-1: no limit).
+  max_ack_pending: Int
+  // Only headers, with the data's size in Nats-Msg-Size.
+  headers_only: Bool
+  // Limits on each pull request.
+  max_batch: Int
+  max_expires_ms: Int
+  max_bytes: Int
+  inactive_threshold_ms: Int
+  replicas: Int
+  memory_storage: Bool
+  metadata: Map[String, String]
+  // Paused until this time (RFC 3339).
+  pause_until: String
+  // Pull requests name a group; "overflow", "pinned_client" or
+  // "prioritized" decides which gets messages.
+  priority_groups: List[String]
+  priority_policy: String
+  priority_timeout_ms: Int
+  // Push consumers: the subject messages are sent to, and the queue group
+  // reading them.
+  deliver_subject: String
+  deliver_group: String
+  flow_control: Bool
+  idle_heartbeat_ms: Int
+}
+
+// A durable pull consumer: every message from the start, each acknowledged.
+fn consumer(name: String) -> ConsumerConfig {
+  ConsumerConfig(
+    name: name,
+    durable: true,
+    description: "",
+    deliver_policy: "all",
+    opt_start_seq: 0,
+    opt_start_time: "",
+    ack_policy: "explicit",
+    ack_wait_ms: 0,
+    max_deliver: 0,
+    backoff_ms: [],
+    filter_subjects: [],
+    replay_policy: "instant",
+    rate_limit_bps: 0,
+    sample_freq: "",
+    max_waiting: 0,
+    max_ack_pending: 0,
+    headers_only: false,
+    max_batch: 0,
+    max_expires_ms: 0,
+    max_bytes: 0,
+    inactive_threshold_ms: 0,
+    replicas: 0,
+    memory_storage: false,
+    metadata: {},
+    pause_until: "",
+    priority_groups: [],
+    priority_policy: "",
+    priority_timeout_ms: 0,
+    deliver_subject: "",
+    deliver_group: "",
+    flow_control: false,
+    idle_heartbeat_ms: 0,
+  )
+}
+
+// An ephemeral pull consumer: named by the server, gone 5 seconds after
+// the last read (unless inactive_threshold_ms says otherwise).
+fn ephemeral() -> ConsumerConfig {
+  var c = consumer("")
+  c.durable = false
+  c
+}
+
+private fn consumer_json(stream: String, c: ConsumerConfig, action: String) -> String {
+  var cfg = obj()
+    .text("name", c.name)
+    .text("durable_name", if c.durable { c.name } else { "" })
+    .text("description", c.description)
+    .text("deliver_policy", c.deliver_policy)
+    .int("opt_start_seq", c.opt_start_seq)
+    .text("opt_start_time", c.opt_start_time)
+    .text("ack_policy", c.ack_policy)
+    .int("ack_wait", ns(c.ack_wait_ms))
+    .int("max_deliver", c.max_deliver)
+    .text("replay_policy", c.replay_policy)
+    .int("rate_limit_bps", c.rate_limit_bps)
+    .text("sample_freq", c.sample_freq)
+    .int("max_waiting", c.max_waiting)
+    .int("max_ack_pending", c.max_ack_pending)
+    .flag("headers_only", c.headers_only)
+    .int("max_batch", c.max_batch)
+    .int("max_expires", ns(c.max_expires_ms))
+    .int("max_bytes", c.max_bytes)
+    .int("inactive_threshold", ns(c.inactive_threshold_ms))
+    .int("num_replicas", c.replicas)
+    .flag("mem_storage", c.memory_storage)
+    .pairs("metadata", c.metadata)
+    .text("pause_until", c.pause_until)
+    .texts("priority_groups", c.priority_groups)
+    .text("priority_policy", c.priority_policy)
+    .int("priority_timeout", ns(c.priority_timeout_ms))
+    .text("deliver_subject", c.deliver_subject)
+    .text("deliver_group", c.deliver_group)
+    .flag("flow_control", c.flow_control)
+    .int("idle_heartbeat", ns(c.idle_heartbeat_ms))
+  var backoff: List[Int] = []
+  for b in c.backoff_ms {
+    backoff.push(ns(b))
+  }
+  cfg = cfg.ints("backoff", backoff)
+  // One filter goes in filter_subject: servers before 2.10 know only that.
+  if c.filter_subjects.len() == 1 {
+    cfg = cfg.text("filter_subject", c.filter_subjects[0])
+  } else {
+    cfg = cfg.texts("filter_subjects", c.filter_subjects)
+  }
+  obj().text("stream_name", stream).inner("config", cfg).text("action", action).done()
+}
+
+// ------------------------------------------------ what the server says about a consumer
+
+type WireConsumerConfig {
+  name: String?
+  durable_name: String?
+  description: String?
+  deliver_policy: String?
+  opt_start_seq: Int?
+  opt_start_time: String?
+  ack_policy: String?
+  ack_wait: Int?
+  max_deliver: Int?
+  backoff: List[Int]?
+  filter_subject: String?
+  filter_subjects: List[String]?
+  replay_policy: String?
+  rate_limit_bps: Int?
+  sample_freq: String?
+  max_waiting: Int?
+  max_ack_pending: Int?
+  headers_only: Bool?
+  max_batch: Int?
+  max_expires: Int?
+  max_bytes: Int?
+  inactive_threshold: Int?
+  num_replicas: Int?
+  mem_storage: Bool?
+  metadata: Map[String, String]?
+  pause_until: String?
+  priority_groups: List[String]?
+  priority_policy: String?
+  priority_timeout: Int?
+  deliver_subject: String?
+  deliver_group: String?
+  flow_control: Bool?
+  idle_heartbeat: Int?
+}
+
+type WireSequences {
+  consumer_seq: Int?
+  stream_seq: Int?
+  last_active: String?
+}
+
+type WireConsumerInfo {
+  stream_name: String
+  name: String
+  created: String?
+  config: WireConsumerConfig
+  delivered: WireSequences?
+  ack_floor: WireSequences?
+  num_ack_pending: Int?
+  num_redelivered: Int?
+  num_waiting: Int?
+  num_pending: Int?
+  cluster: WireCluster?
+  push_bound: Bool?
+  paused: Bool?
+  pause_remaining: Int?
+}
+
+// How far a consumer got: the last message sent (delivered), or the last
+// below which everything was acknowledged (ack floor).
+type Sequences {
+  consumer_seq: Int
+  stream_seq: Int
+  // RFC 3339; "" if never.
+  last_active: String
+}
+
+type ConsumerInfo {
+  stream: String
+  name: String
+  created: String
+  config: ConsumerConfig
+  delivered: Sequences
+  ack_floor: Sequences
+  // Sent, waiting for an ack.
+  ack_pending: Int
+  redelivered: Int
+  // Pull requests waiting.
+  waiting: Int
+  // Messages not sent yet.
+  pending: Int
+  cluster: ClusterInfo
+  // A push consumer someone is reading.
+  push_bound: Bool
+  paused: Bool
+  pause_remaining_ms: Int
+}
+
+private fn sequences_of(w: WireSequences?) -> Sequences {
+  let s = w ?? WireSequences(none, none, none)
+  Sequences(s.consumer_seq ?? 0, s.stream_seq ?? 0, s.last_active ?? "")
+}
+
+private fn from_wire_consumer(w: WireConsumerConfig) -> ConsumerConfig {
+  var backoff: List[Int] = []
+  for b in w.backoff ?? [] {
+    backoff.push(ms_of(b))
+  }
+  var filters = w.filter_subjects ?? []
+  let one = w.filter_subject ?? ""
+  if one != "" {
+    filters = [one]
+  }
+  ConsumerConfig(
+    name: w.name ?? (w.durable_name ?? ""),
+    durable: (w.durable_name ?? "") != "",
+    description: w.description ?? "",
+    deliver_policy: w.deliver_policy ?? "all",
+    opt_start_seq: w.opt_start_seq ?? 0,
+    opt_start_time: w.opt_start_time ?? "",
+    ack_policy: w.ack_policy ?? "explicit",
+    ack_wait_ms: ms_of(w.ack_wait ?? 0),
+    max_deliver: w.max_deliver ?? -1,
+    backoff_ms: backoff,
+    filter_subjects: filters,
+    replay_policy: w.replay_policy ?? "instant",
+    rate_limit_bps: w.rate_limit_bps ?? 0,
+    sample_freq: w.sample_freq ?? "",
+    max_waiting: w.max_waiting ?? 0,
+    max_ack_pending: w.max_ack_pending ?? 0,
+    headers_only: w.headers_only ?? false,
+    max_batch: w.max_batch ?? 0,
+    max_expires_ms: ms_of(w.max_expires ?? 0),
+    max_bytes: w.max_bytes ?? 0,
+    inactive_threshold_ms: ms_of(w.inactive_threshold ?? 0),
+    replicas: w.num_replicas ?? 0,
+    memory_storage: w.mem_storage ?? false,
+    metadata: w.metadata ?? {},
+    pause_until: w.pause_until ?? "",
+    priority_groups: w.priority_groups ?? [],
+    priority_policy: w.priority_policy ?? "",
+    priority_timeout_ms: ms_of(w.priority_timeout ?? 0),
+    deliver_subject: w.deliver_subject ?? "",
+    deliver_group: w.deliver_group ?? "",
+    flow_control: w.flow_control ?? false,
+    idle_heartbeat_ms: ms_of(w.idle_heartbeat ?? 0),
+  )
+}
+
+private fn from_wire_consumer_info(w: WireConsumerInfo) -> ConsumerInfo {
+  ConsumerInfo(
+    stream: w.stream_name,
+    name: w.name,
+    created: w.created ?? "",
+    config: from_wire_consumer(w.config),
+    delivered: sequences_of(w.delivered),
+    ack_floor: sequences_of(w.ack_floor),
+    ack_pending: w.num_ack_pending ?? 0,
+    redelivered: w.num_redelivered ?? 0,
+    waiting: w.num_waiting ?? 0,
+    pending: w.num_pending ?? 0,
+    cluster: from_wire_cluster(w.cluster),
+    push_bound: w.push_bound ?? false,
+    paused: w.paused ?? false,
+    pause_remaining_ms: ms_of(w.pause_remaining ?? 0),
+  )
+}
+
+private fn consumer_info_of(text: String) -> ConsumerInfo! {
+  let w: WireConsumerInfo? = json.decode(text)
+  match w {
+    some(info) -> from_wire_consumer_info(info)
+    none -> return Failed("nats: JetStream sent consumer information this client can't read")
+  }
+}
+
+type WireConsumerList {
+  total: Int
+  consumers: List[WireConsumerInfo]?
+}
+
+type WirePause {
+  paused: Bool?
+  pause_until: String?
+  pause_remaining: Int?
+}
+
+// ------------------------------------------------ pulling messages
+
+// One request for messages.
+type PullRequest {
+  // At most this many messages, and this many bytes (0: no byte limit).
+  batch: Int
+  max_bytes: Int
+  // How long the server keeps the request open.
+  expires_ms: Int
+  // Answer at once with what there is, even nothing.
+  no_wait: Bool
+  // The server sends a heartbeat this often while it has nothing.
+  heartbeat_ms: Int
+  // Priority groups: the group, and for "overflow" the thresholds.
+  group: String
+  min_pending: Int
+  min_ack_pending: Int
+  // "prioritized": lower is served first.
+  priority: Int
+}
+
+fn pull(batch: Int, expires_ms: Int) -> PullRequest {
+  PullRequest(batch, 0, expires_ms, false, 0, "", 0, 0, 0)
+}
+
+private fn pull_json(r: PullRequest, pin: String) -> String {
+  obj()
+    .raw("batch", "{r.batch}")
+    .int("max_bytes", r.max_bytes)
+    .int("expires", ns(r.expires_ms))
+    .flag("no_wait", r.no_wait)
+    .int("idle_heartbeat", ns(r.heartbeat_ms))
+    .text("group", r.group)
+    .int("min_pending", r.min_pending)
+    .int("min_ack_pending", r.min_ack_pending)
+    .int("priority", r.priority)
+    .text("id", pin)
+    .done()
+}
+
+// What a status message from a pull request means: "data" (a message),
+// "beat" (a heartbeat), "done" (the request ended), or a failure.
+private fn pull_status(m: Msg) -> String! {
+  if m.status == 0 {
+    return "data"
+  }
+  if m.status == 100 {
+    return "beat"
+  }
+  if m.status == 404 or m.status == 408 {
+    return "done"
+  }
+  let what = m.description.lower()
+  if m.status == 409 {
+    if what.contains("message size exceeds maxbytes") or what.contains("leadership change") or what.contains("batch completed") {
+      return "done"
+    }
+    if what.contains("consumer deleted") {
+      return NotFound("nats: JetStream: the consumer was deleted", {"code": "409"})
+    }
+    return Conflict("nats: JetStream: {m.description}", {"code": "409"})
+  }
+  // No one listens on the consumer's subject.
+  if m.status == 503 {
+    return NotFound("nats: JetStream: no such consumer (or JetStream isn't enabled)", {"code": "503"})
+  }
+  if m.status == 423 {
+    return Conflict("nats: JetStream: {m.description} (another client is pinned)", {"code": "423"})
+  }
+  if m.status == 400 {
+    return Invalid("nats: JetStream: {m.description}", {"code": "400"})
+  }
+  Failed("nats: JetStream: {m.status} {m.description}", {"code": "{m.status}"})
+}
+
+// ------------------------------------------------ reading continuously
+
+// Settings for consume: how many messages it asks for at a time, and how
+// it notices a server that went quiet.
+type ConsumeOptions {
+  batch: Int
+  max_bytes: Int
+  expires_ms: Int
+  heartbeat_ms: Int
+}
+
+fn consume_options() -> ConsumeOptions {
+  ConsumeOptions(100, 0, 30_000, 10_000)
+}
+
+// Messages from a consumer, as they come: the next ones are asked for
+// before these run out.
+type Pull {
+  messages: Channel[Msg]
+  // Why it stopped (the consumer deleted, the connection closed...).
+  ended: Channel[String]
+  sub: Sub
+
+  // The next message; none once stopped.
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  // The next message within `ms`, or none.
+  fn next_within(self, ms: Int) -> Msg? {
+    self.messages.receive_within(ms)
+  }
+
+  // Stops asking for more.
+  fn stop(self) {
+    self.sub.unsubscribe() catch e {}
+    self.messages.close()
+  }
+}
+
+// ---------------------------------------------------------------- ordered consumers
+
+type OrderedConfig {
+  // The subjects it reads (empty: all the stream's).
+  filter_subjects: List[String]
+  // "all", "last", "new", "by_start_sequence", "by_start_time" or
+  // "last_per_subject".
+  deliver_policy: String
+  opt_start_seq: Int
+  // RFC 3339, for "by_start_time".
+  opt_start_time: String
+  // "instant", or "original": at the pace they were stored.
+  replay_policy: String
+  // Messages without their data (headers and Nats-Msg-Size).
+  headers_only: Bool
+  // The server removes the consumer after this long without the client.
+  inactive_threshold_ms: Int
+  // Times it may be remade before it gives up (-1: no limit).
+  max_resets: Int
+}
+
+fn ordered() -> OrderedConfig {
+  OrderedConfig([], "all", 0, "", "instant", false, 300_000, -1)
+}
+
+type Ordered {
+  messages: Channel[Msg]
+  // Receives true once the messages there were when it started have all
+  // come (at once if there were none).
+  ready: Channel[Bool]
+  // Why it ended: "stopped", or the stream gone, or too many resets.
+  ended: Channel[String]
+  stopping: Channel[Bool]
+
+  // The next message; none once ended.
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  fn next_within(self, ms: Int) -> Msg? {
+    self.messages.receive_within(ms)
+  }
+
+  // Stops it and removes its consumer from the server.
+  fn stop(self) {
+    self.stopping.send(true)
+  }
+}
+
+// ---------------------------------------------------------------- push consumers
+
+type Push {
+  messages: Channel[Msg]
+  // Why it stopped (unsubscribed, the connection closed).
+  ended: Channel[String]
+  // The latest problem seen while it goes on ("no heartbeat in ... ms").
+  alerts: Channel[String]
+  sub: Sub
+
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  fn next_within(self, ms: Int) -> Msg? {
+    self.messages.receive_within(ms)
+  }
+
+  fn stop(self) {
+    self.sub.unsubscribe() catch e {}
+  }
+}
+
+// Passes a push consumer's messages on; answers flow control.
+private fn push_pump(sub: Sub, heartbeat_ms: Int, out: Channel[Msg], ended: Channel[String], alerts: Channel[String]) {
+  // Two heartbeats missed: something is wrong. Without heartbeats, wait
+  // as long as it takes.
+  let wait = if heartbeat_ms > 0 { heartbeat_ms * 2 } else { 3_600_000 }
+  var quiet = false
+  while true {
+    let got = sub.next_within(wait) catch e {
+      ended.send(e.message)
+      out.close()
+      return
+    }
+    match got {
+      none -> {
+        if heartbeat_ms > 0 and not quiet {
+          quiet = true
+          // Only the latest alert is kept.
+          let _old = alerts.receive_within(0)
+          alerts.send("nats: no heartbeat from the consumer in {wait} ms")
+        }
+      }
+      some(m) -> {
+        quiet = false
+        if m.status == 100 {
+          // Flow control asks for an answer; a heartbeat may carry a
+          // stalled flow control's subject.
+          if m.reply != "" {
+            m.respond("") catch e {}
+          }
+          match m.header_value("Nats-Consumer-Stalled") {
+            some(stalled) -> {
+              var resume = m
+              resume.reply = stalled
+              resume.respond("") catch e {}
+            }
+            none -> {}
+          }
+        } else if m.status == 0 {
+          out.send(m)
+        }
+      }
+    }
+  }
+}
+
+private fn pump(js: JetStream, subject: String, sub: Sub, o: ConsumeOptions, out: Channel[Msg], ended: Channel[String]) {
+  var pending = 0
+  var ask = true
+  while true {
+    if ask or pending <= o.batch / 2 {
+      let want = o.batch - pending
+      let body = pull_json(PullRequest(want, o.max_bytes, o.expires_ms, false, o.heartbeat_ms, "", 0, 0, 0), "")
+      // A pull that can't go out is a lost pull: the heartbeat check
+      // below asks again, and a closed connection ends the subscription.
+      js.conn.publish_msg(msg(subject, body).reply_to(sub.subject)) catch e {}
+      pending += want
+      ask = false
+    }
+    // Two heartbeats missed: the request is lost (a reconnect, a new
+    // leader). Ask again.
+    let got = sub.next_within(o.heartbeat_ms * 2) catch e {
+      ended.send(e.message)
+      out.close()
+      return
+    }
+    match got {
+      some(m) -> {
+        let what = pull_status(m) catch e {
+          ended.send(e.message)
+          out.close()
+          return
+        }
+        match what {
+          "data" -> {
+            pending -= 1
+            out.send(m)
+          }
+          "done" -> {
+            // What the ended request still owed.
+            let left = (first_header(m.headers, "Nats-Pending-Messages") ?? "").to_int() ?? pending
+            pending -= left
+            if pending < 0 {
+              pending = 0
+            }
+          }
+          _ -> {}
+        }
+      }
+      none -> {
+        pending = 0
+        ask = true
+      }
+    }
+  }
+}
+
+// ================================================================ key-value store
+//
+// A bucket of keys and values, kept in a stream named KV_<bucket>: each
+// key is a subject ($KV.<bucket>.<key>), each change a message, and its
+// sequence is the key's revision. Deleting leaves a marker, so watchers
+// see it.
+
+type KvConfig {
+  bucket: String
+  description: String
+  // -1: no limit.
+  max_value_size: Int
+  // How many values each key keeps (1 to 64).
+  history: Int
+  // How long a value is kept (0: forever).
+  ttl_ms: Int
+  max_bytes: Int
+  storage: String
+  replicas: Int
+  placement: Placement
+  republish: Republish?
+  mirror: StreamSource?
+  sources: List[StreamSource]
+  compression: Bool
+  metadata: Map[String, String]
+  // Keys removed by their TTL leave a marker for this long (servers 2.11+).
+  limit_marker_ttl_ms: Int
+}
+
+// A bucket's settings: one value per key, on disk, no limits.
+fn key_value_config(bucket: String) -> KvConfig {
+  KvConfig(bucket, "", -1, 1, 0, -1, "file", 1, Placement("", []), none, none, [], false, {}, 0)
+}
+
+// One value of a key, or the marker of its removal.
+type KvEntry {
+  bucket: String
+  key: String
+  value: Bytes
+  revision: Int
+  // RFC 3339.
+  created: String
+  // For watchers: how many changes came after this one when it was read.
+  delta: Int
+  // "PUT", "DEL" or "PURGE".
+  operation: String
+
+  fn text(self) -> String {
+    self.value.to_string() ?? ""
+  }
+}
+
+type KvStatus {
+  bucket: String
+  // Values and markers kept, in all keys.
+  values: Int
+  history: Int
+  ttl_ms: Int
+  bytes: Int
+  storage: String
+  replicas: Int
+  compressed: Bool
+  metadata: Map[String, String]
+  limit_marker_ttl_ms: Int
+}
+
+// How a watch starts and what it shows.
+type KvWatchOptions {
+  // Every value each key kept, not only its last.
+  include_history: Bool
+  // No markers of removed keys.
+  ignore_deletes: Bool
+  // Entries without their values (keys and revisions only).
+  meta_only: Bool
+  // Only changes from now on.
+  updates_only: Bool
+  // Changes from this revision on (0: not used).
+  resume_from: Int
+}
+
+fn watch_options() -> KvWatchOptions {
+  KvWatchOptions(false, false, false, false, 0)
+}
+
+private fn check_bucket(name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: a bucket needs a name")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+    if not ok {
+      return Invalid("nats: a bucket name has only letters, digits, - and _: {visible_subject(name)}")
+    }
+  }
+}
+
+// Letters, digits and - / _ = . (not first or last, never two dots in a
+// row); `pattern` also allows the wildcards * and >.
+private fn check_key(key: String, pattern: Bool) -> ! {
+  if key == "" or key.starts_with(".") or key.ends_with(".") or key.contains("..") {
+    return Invalid("nats: a key can't be empty, start or end with a dot, or have two dots in a row: {visible_subject(key)}")
+  }
+  for i in 0..key.len() {
+    let b = key.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 47 or b == 95 or b == 61 or b == 46 or (pattern and (b == 42 or b == 62))
+    if not ok {
+      return Invalid("nats: a key has only letters, digits and - / _ = .: {visible_subject(key)}")
+    }
+  }
+}
+
+private fn kv_stream(c: KvConfig) -> StreamConfig! {
+  check_bucket(c.bucket)?
+  if c.history < 1 or c.history > 64 {
+    return Invalid("nats: a bucket keeps 1 to 64 values per key, not {c.history}")
+  }
+  var s = stream("KV_{c.bucket}", ["$KV.{c.bucket}.>"])
+  s.description = c.description
+  s.max_msgs_per_subject = c.history
+  s.max_bytes = c.max_bytes
+  s.max_age_ms = c.ttl_ms
+  s.max_msg_size = c.max_value_size
+  s.storage = c.storage
+  s.replicas = c.replicas
+  s.placement = c.placement
+  s.republish = c.republish
+  s.allow_rollup = true
+  s.deny_delete = true
+  s.discard = "new"
+  s.allow_direct = true
+  s.metadata = c.metadata
+  if c.compression {
+    s.compression = "s2"
+  }
+  // Duplicates aren't a concern for a bucket: a short window, never longer
+  // than its values live.
+  s.duplicate_window_ms = 120_000
+  if c.ttl_ms > 0 and c.ttl_ms < 120_000 {
+    s.duplicate_window_ms = c.ttl_ms
+  }
+  if c.limit_marker_ttl_ms > 0 {
+    s.allow_msg_ttl = true
+    s.subject_delete_marker_ttl_ms = c.limit_marker_ttl_ms
+  }
+  match c.mirror {
+    some(m) -> {
+      var copy = m
+      if not copy.name.starts_with("KV_") {
+        copy.name = "KV_{copy.name}"
+      }
+      s.mirror = copy
+      s.mirror_direct = true
+      s.subjects = []
+    }
+    none -> {}
+  }
+  if c.sources.len() > 0 {
+    var sources: List[StreamSource] = []
+    for src in c.sources {
+      var copy = src
+      if not copy.name.starts_with("KV_") {
+        copy.name = "KV_{copy.name}"
+      }
+      sources.push(copy)
+    }
+    s.sources = sources
+  }
+  s
+}
+
+private fn kv_status_of(bucket: String, info: StreamInfo) -> KvStatus {
+  let c = info.config
+  KvStatus(bucket, info.state.messages, c.max_msgs_per_subject, c.max_age_ms, info.state.bytes, c.storage, c.replicas, c.compression == "s2", c.metadata, c.subject_delete_marker_ttl_ms)
+}
+
+private fn operation_of(headers: Map[String, List[String]]) -> String {
+  let op = first_header(headers, "KV-Operation") ?? "PUT"
+  if op == "" { "PUT" } else { op }
+}
+
+type KeyValue {
+  js: JetStream
+  bucket: String
+  stream: String
+  // "$KV.<bucket>."
+  prefix: String
+
+  fn put(self, key: String, text: String) -> Int! {
+    self.put_bytes(key, text.to_bytes())
+  }
+
+  // Sets a key; its new revision.
+  fn put_bytes(self, key: String, value: Bytes) -> Int! {
+    check_key(key, false)?
+    self.js.publish_msg(msg_bytes(self.prefix + key, value))?.seq
+  }
+
+  // Sets a key that has no value (never had, or was removed). Conflict if
+  // it has one.
+  fn create(self, key: String, text: String) -> Int! {
+    self.create_bytes(key, text.to_bytes(), 0)
+  }
+
+  // The same, removed by itself after `ttl_ms` (the bucket needs
+  // limit_marker_ttl_ms).
+  fn create_with_ttl(self, key: String, text: String, ttl_ms: Int) -> Int! {
+    self.create_bytes(key, text.to_bytes(), ttl_ms)
+  }
+
+  private fn create_bytes(self, key: String, value: Bytes, ttl_ms: Int) -> Int! {
+    check_key(key, false)?
+    var m = msg_bytes(self.prefix + key, value).expect_last_subject_seq(0)
+    if ttl_ms > 0 {
+      m = m.with_ttl_ms(ttl_ms)
+    }
+    let first = self.js.publish_msg(m) catch Conflict(e) {
+      // Removed before: its marker is the last message. Write after it.
+      let last = self.last(key)?
+      if last.operation == "PUT" {
+        return Conflict("nats: key {key} already has a value", {"key": key, "revision": "{last.revision}"})
+      }
+      var again = msg_bytes(self.prefix + key, value).expect_last_subject_seq(last.revision)
+      if ttl_ms > 0 {
+        again = again.with_ttl_ms(ttl_ms)
+      }
+      return self.js.publish_msg(again)?.seq
+    }
+    first.seq
+  }
+
+  // Sets a key only if its revision is still `last`: Conflict if someone
+  // changed it since it was read.
+  fn update(self, key: String, text: String, last: Int) -> Int! {
+    self.update_bytes(key, text.to_bytes(), last)
+  }
+
+  fn update_bytes(self, key: String, value: Bytes, last: Int) -> Int! {
+    check_key(key, false)?
+    let a = self.js.publish_msg(msg_bytes(self.prefix + key, value).expect_last_subject_seq(last)) catch Conflict(e) {
+      return Conflict("nats: key {key} changed since revision {last}", {"key": key})
+    }
+    a.seq
+  }
+
+  // A key's value; NotFound if it has none.
+  fn get(self, key: String) -> KvEntry! {
+    let e = self.last(key)?
+    if e.operation != "PUT" {
+      return NotFound("nats: key {key} not found", {"key": key})
+    }
+    e
+  }
+
+  // The value a key had at this revision.
+  fn get_revision(self, key: String, revision: Int) -> KvEntry! {
+    check_key(key, false)?
+    let m = self.js.get_msg(self.stream, revision) catch NotFound {
+      return NotFound("nats: key {key} has no revision {revision}", {"key": key})
+    }
+    if m.subject != self.prefix + key {
+      return NotFound("nats: key {key} has no revision {revision}", {"key": key})
+    }
+    let e = self.entry_of(m)
+    if e.operation != "PUT" {
+      return NotFound("nats: key {key} was removed at revision {revision}", {"key": key})
+    }
+    e
+  }
+
+  // The last thing written to a key, a value or a marker.
+  private fn last(self, key: String) -> KvEntry! {
+    check_key(key, false)?
+    let m = self.js.direct_get_last(self.stream, self.prefix + key) catch NotFound {
+      return NotFound("nats: key {key} not found", {"key": key})
+    }
+    self.entry_of(m)
+  }
+
+  private fn entry_of(self, m: StoredMsg) -> KvEntry {
+    KvEntry(self.bucket, m.subject.slice(self.prefix.len(), m.subject.len()), m.data, m.seq, m.time, 0, operation_of(m.headers))
+  }
+
+  // Removes a key: its values stay in its history, with a marker after.
+  fn delete(self, key: String) -> ! {
+    check_key(key, false)?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", "DEL"))?
+  }
+
+  // The same, only if its revision is still `last`.
+  fn delete_if(self, key: String, last: Int) -> ! {
+    check_key(key, false)?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", "DEL").expect_last_subject_seq(last)) catch Conflict(e) {
+      return Conflict("nats: key {key} changed since revision {last}", {"key": key})
+    }
+  }
+
+  // Removes a key and its whole history, leaving only a marker.
+  fn purge(self, key: String) -> ! {
+    check_key(key, false)?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", "PURGE").with_rollup("sub"))?
+  }
+
+  // Every key that has a value.
+  fn keys(self) -> List[String]! {
+    self.keys_matching([">"])
+  }
+
+  // The keys matching any of these patterns (* and > as in subjects).
+  fn keys_matching(self, patterns: List[String]) -> List[String]! {
+    var filters: List[String] = []
+    for p in patterns {
+      check_key(p, true)?
+      filters.push(self.prefix + p)
+    }
+    var out: List[String] = []
+    for e in self.read_all(filters, "last_per_subject", true)? {
+      if e.operation == "PUT" {
+        out.push(e.key)
+      }
+    }
+    out
+  }
+
+  // Every value a key kept, oldest first, markers included.
+  fn history(self, key: String) -> List[KvEntry]! {
+    check_key(key, false)?
+    let all = self.read_all([self.prefix + key], "all", false)?
+    if all.len() == 0 {
+      return NotFound("nats: key {key} not found", {"key": key})
+    }
+    all
+  }
+
+  // Reads what a temporary consumer has, from start to end.
+  private fn read_all(self, filters: List[String], policy: String, meta_only: Bool) -> List[KvEntry]! {
+    var out: List[KvEntry] = []
+    for m in read_subject(self.js, self.stream, filters, policy, meta_only)? {
+      out.push(self.watched(m)?)
+    }
+    out
+  }
+
+  // A consumer's message as an entry.
+  private fn watched(self, m: Msg) -> KvEntry! {
+    let meta = m.metadata()?
+    KvEntry(self.bucket, m.subject.slice(self.prefix.len(), m.subject.len()), m.data, meta.stream_seq, time.from_unix_ms(meta.timestamp_ns / 1_000_000).iso(), meta.pending, operation_of(m.headers))
+  }
+
+  // Changes to every key, as they happen: first each key's value.
+  fn watch_all(self) -> KvWatcher! {
+    self.watch_with(">", watch_options())
+  }
+
+  fn watch(self, pattern: String) -> KvWatcher! {
+    self.watch_with(pattern, watch_options())
+  }
+
+  fn watch_with(self, pattern: String, o: KvWatchOptions) -> KvWatcher! {
+    check_key(pattern, true)?
+    var c = ephemeral()
+    c.filter_subjects = [self.prefix + pattern]
+    c.ack_policy = "none"
+    c.headers_only = o.meta_only
+    c.memory_storage = true
+    c.inactive_threshold_ms = 30_000
+    c.deliver_policy = "last_per_subject"
+    if o.include_history {
+      c.deliver_policy = "all"
+    }
+    if o.updates_only {
+      c.deliver_policy = "new"
+    }
+    if o.resume_from > 0 {
+      c.deliver_policy = "by_start_sequence"
+      c.opt_start_seq = o.resume_from
+    }
+    let out: Channel[KvEntry] = channel(256)
+    let ready: Channel[Bool] = channel(1)
+    let stop: Channel[Bool] = channel(1)
+    let started: Channel[String!] = channel(1)
+    let kv = self
+    let each = fn(m: Msg, meta: MsgMeta) {
+      let e = KvEntry(kv.bucket, m.subject.slice(kv.prefix.len(), m.subject.len()), m.data, meta.stream_seq, time.from_unix_ms(meta.timestamp_ns / 1_000_000).iso(), meta.pending, operation_of(m.headers))
+      if not (o.ignore_deletes and e.operation != "PUT") {
+        out.send(e)
+      }
+    }
+    spawn ordered_run(OrderedRun(self.js, self.stream, c, -1, ready, stop, started), each, fn(why: String) { out.close() })
+    // The watch's process always says, first, whether it started.
+    let first: String! = started.receive() ?? Unavailable("nats: the watch ended before it started")
+    let consumer = first?
+    KvWatcher(out, ready, stop, consumer)
+  }
+
+  // Removes the markers of removed keys: those older than `older_ms`
+  // entirely, the newer ones down to the marker alone.
+  fn purge_deletes(self, older_ms: Int) -> ! {
+    // The date, not time.now_ms() (a clock for measuring durations).
+    let cutoff = time.now().unix_ms() - older_ms
+    for e in self.read_all([self.prefix + ">"], "last_per_subject", true)? {
+      if e.operation != "PUT" {
+        let when = (time.parse(e.created) ?? time.from_unix(0)).unix_ms()
+        let keep = if when < cutoff { 0 } else { 1 }
+        let _n = self.js.purge(self.stream, self.prefix + e.key, keep, 0)?
+      }
+    }
+  }
+
+  fn status(self) -> KvStatus! {
+    kv_status_of(self.bucket, self.js.stream_info(self.stream)?)
+  }
+}
+
+// Changes to a bucket's keys.
+type KvWatcher {
+  updates: Channel[KvEntry]
+  // Receives true once the values there were when it started have all
+  // come (at once if there were none).
+  ready: Channel[Bool]
+  stopping: Channel[Bool]
+  consumer: String
+
+  fn next(self) -> KvEntry? {
+    self.updates.receive()
+  }
+
+  fn next_within(self, ms: Int) -> KvEntry? {
+    self.updates.receive_within(ms)
+  }
+
+  fn stop(self) {
+    self.stopping.send(true)
+  }
+}
+
+/*
+  An ordered consumer's process. Each message's consumer sequence must
+  follow the last; a gap (a lost message, a restarted server) starts a
+  new consumer right after the last message seen, so nothing is skipped
+  or repeated. `each` gets every message in order; `done` the reason it
+  ended. `ready` gets true once caught up (nothing pending).
+*/
+// What an ordered consumer's process needs: where it reads, and how it talks back.
+type OrderedRun {
+  js: JetStream
+  stream: String
+  first: ConsumerConfig
+  max_resets: Int
+  ready: Channel[Bool]
+  stop: Channel[Bool]
+  started: Channel[String!]
+}
+
+private fn ordered_run(r: OrderedRun, each: fn(Msg, MsgMeta), done: fn(String)) {
+  let js = r.js
+  let stream = r.stream
+  let max_resets = r.max_resets
+  let ready = r.ready
+  let stop = r.stop
+  let started = r.started
+  var c = r.first
+  var told = false
+  // `ready` holds one value: sent once.
+  var said_ready = false
+  var last_seq = 0
+  var resets = 0
+  var opts = consume_options()
+  opts.batch = 256
+  opts.expires_ms = 5_000
+  opts.heartbeat_ms = 2_000
+  while true {
+    let info = js.add_consumer(stream, c) catch e {
+      if not told {
+        started.send(e)
+        return
+      }
+      // The stream is gone: it ends. Anything else (a server coming
+      // back): try again a moment later.
+      if is_not_found(e) {
+        done("nats: the stream {stream} is gone")
+        return
+      }
+      time.sleep(500)
+      continue
+    }
+    if not told {
+      started.send(info.name)
+      told = true
+    }
+    if info.pending == 0 and not said_ready {
+      ready.send(true)
+      said_ready = true
+    }
+    // The consumer was just made: only a lost connection fails here, and
+    // the next round finds out.
+    let p = js.consume_with(stream, info.name, opts) catch e {
+      time.sleep(500)
+      continue
+    }
+    var expect = 1
+    var restart = false
+    while not restart {
+      match stop.receive_within(0) {
+        some(_) -> {
+          p.stop()
+          js.delete_consumer(stream, info.name) catch e {}
+          done("stopped")
+          return
+        }
+        none -> {}
+      }
+      match p.next_within(250) {
+        some(m) -> {
+          let meta = m.metadata() catch e {
+            continue
+          }
+          if meta.consumer_seq != expect {
+            restart = true
+            continue
+          }
+          expect += 1
+          last_seq = meta.stream_seq
+          each(m, meta)
+          if meta.pending == 0 and not said_ready {
+            ready.send(true)
+            said_ready = true
+          }
+        }
+        none -> match p.ended.receive_within(0) {
+          some(_) -> restart = true
+          none -> {}
+        }
+      }
+    }
+    p.stop()
+    js.delete_consumer(stream, info.name) catch e {}
+    resets += 1
+    if max_resets >= 0 and resets > max_resets {
+      done("nats: the ordered consumer was reset more than {max_resets} times")
+      return
+    }
+    c.deliver_policy = "by_start_sequence"
+    c.opt_start_seq = last_seq + 1
+    c.opt_start_time = ""
+  }
+}
+
+// ================================================================ object store
+//
+// Files of any size, kept in a stream named OBJ_<bucket>: each object's
+// data in chunks on $O.<bucket>.C.<id>, its description (size, SHA-256,
+// chunk count) on $O.<bucket>.M.<name in base64>. A new version replaces
+// the description, then the old chunks are removed.
+
+type ObjectStoreConfig {
+  bucket: String
+  description: String
+  ttl_ms: Int
+  // -1: no limit.
+  max_bytes: Int
+  storage: String
+  replicas: Int
+  placement: Placement
+  compression: Bool
+  metadata: Map[String, String]
+}
+
+fn object_store_config(bucket: String) -> ObjectStoreConfig {
+  ObjectStoreConfig(bucket, "", 0, -1, "file", 1, Placement("", []), false, {})
+}
+
+// What to store with an object.
+type ObjectMeta {
+  name: String
+  description: String
+  headers: Map[String, List[String]]
+  metadata: Map[String, String]
+  // Bytes per chunk (0: 128 KB).
+  chunk_size: Int
+}
+
+fn object(name: String) -> ObjectMeta {
+  ObjectMeta(name, "", {}, {}, 0)
+}
+
+// Another object (or a whole bucket, if name is "") an object points to.
+type ObjectLink {
+  bucket: String
+  name: String
+}
+
+type ObjectInfo {
+  name: String
+  description: String
+  headers: Map[String, List[String]]
+  metadata: Map[String, String]
+  bucket: String
+  // Where its chunks are.
+  nuid: String
+  size: Int
+  // RFC 3339.
+  modified: String
+  chunks: Int
+  // "SHA-256=" and the hash, in URL-safe base64.
+  digest: String
+  deleted: Bool
+  link: ObjectLink?
+  chunk_size: Int
+}
+
+type ObjectStoreStatus {
+  bucket: String
+  description: String
+  ttl_ms: Int
+  storage: String
+  replicas: Int
+  sealed: Bool
+  // Bytes stored.
+  size: Int
+  compressed: Bool
+  metadata: Map[String, String]
+}
+
+type WireLink {
+  bucket: String
+  name: String?
+}
+
+type WireObjectOptions {
+  link: WireLink?
+  max_chunk_size: Int?
+}
+
+type WireObjectInfo {
+  name: String
+  description: String?
+  headers: Map[String, List[String]]?
+  metadata: Map[String, String]?
+  options: WireObjectOptions?
+  bucket: String
+  nuid: String
+  size: Int?
+  mtime: String?
+  chunks: Int?
+  digest: String?
+  deleted: Bool?
+}
+
+private fn object_info_of(text: String) -> ObjectInfo! {
+  let w: WireObjectInfo? = json.decode(text)
+  let i = match w {
+    some(v) -> v
+    none -> return Failed("nats: an object description this client can't read")
+  }
+  let o = i.options ?? WireObjectOptions(none, none)
+  var link: ObjectLink? = none
+  match o.link {
+    some(l) -> link = ObjectLink(l.bucket, l.name ?? "")
+    none -> {}
+  }
+  ObjectInfo(i.name, i.description ?? "", i.headers ?? {}, i.metadata ?? {}, i.bucket, i.nuid, i.size ?? 0, i.mtime ?? "", i.chunks ?? 0, i.digest ?? "", i.deleted ?? false, link, o.max_chunk_size ?? 0)
+}
+
+private fn object_json(i: ObjectInfo) -> String {
+  var options = obj().int("max_chunk_size", i.chunk_size)
+  match i.link {
+    some(l) -> options = options.inner("link", obj().raw("bucket", json.encode(l.bucket)).text("name", l.name))
+    none -> {}
+  }
+  var o = obj()
+    .raw("name", json.encode(i.name))
+    .text("description", i.description)
+    .pairs("metadata", i.metadata)
+    .inner("options", options)
+    .raw("bucket", json.encode(i.bucket))
+    .raw("nuid", json.encode(i.nuid))
+    .raw("size", "{i.size}")
+    .raw("mtime", json.encode(i.modified))
+    .raw("chunks", "{i.chunks}")
+    .text("digest", i.digest)
+    .flag("deleted", i.deleted)
+  if i.headers.len() > 0 {
+    o = o.raw("headers", json.encode(i.headers))
+  }
+  o.done()
+}
+
+// Base64 with - and _ instead of + and / (padding kept), as Go's
+// URLEncoding: safe in a subject.
+private fn url_base64(b: Bytes) -> String {
+  base64.encode(b).replace("+", "-").replace("/", "_")
+}
+
+private fn digest_of(data: Bytes) -> String {
+  "SHA-256=" + url_base64(crypto.sha256(data))
+}
+
+private fn object_status_of(bucket: String, info: StreamInfo) -> ObjectStoreStatus {
+  let c = info.config
+  ObjectStoreStatus(bucket, c.description, c.max_age_ms, c.storage, c.replicas, c.sealed, info.state.bytes, c.compression == "s2", c.metadata)
+}
+
+private fn check_object_name(name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: an object needs a name")
+  }
+}
+
+type ObjectStore {
+  js: JetStream
+  bucket: String
+  stream: String
+
+  private fn meta_subject(self, name: String) -> String {
+    "$O.{self.bucket}.M.{url_base64(name.to_bytes())}"
+  }
+
+  private fn chunk_subject(self, nuid: String) -> String {
+    "$O.{self.bucket}.C.{nuid}"
+  }
+
+  fn put_string(self, name: String, text: String) -> ObjectInfo! {
+    self.put(object(name), text.to_bytes())
+  }
+
+  fn put_bytes(self, name: String, data: Bytes) -> ObjectInfo! {
+    self.put(object(name), data)
+  }
+
+  // Stores the file at `path` under `name`.
+  fn put_file(self, name: String, path: String) -> ObjectInfo! {
+    self.put(object(name), fs.read_bytes(path)?)
+  }
+
+  // Stores an object, replacing the one with the same name.
+  fn put(self, meta: ObjectMeta, data: Bytes) -> ObjectInfo! {
+    check_object_name(meta.name)?
+    if meta.chunk_size < 0 {
+      return Invalid("nats: a chunk size can't be negative, got {meta.chunk_size}")
+    }
+    let before = self.info_any(meta.name) catch NotFound {
+      none
+    }
+    let size = if meta.chunk_size == 0 { 128 * 1024 } else { meta.chunk_size }
+    let nuid = nuid()
+    let subject = self.chunk_subject(nuid)
+    // The chunks, sent all at once, then their acknowledgements.
+    var waiting: List[PubAckFuture] = []
+    var at = 0
+    while at < data.len() {
+      let end = if at + size > data.len() { data.len() } else { at + size }
+      waiting.push(self.js.publish_async(msg_bytes(subject, data.slice(at, end))))
+      at = end
+    }
+    for w in waiting {
+      let _a = w.wait() catch e {
+        let _n = self.js.purge(self.stream, subject, 0, 0) catch e2 { 0 }
+        return e
+      }
+    }
+    let info = ObjectInfo(meta.name, meta.description, meta.headers, meta.metadata, self.bucket, nuid, data.len(), time.now().iso(), waiting.len(), digest_of(data), false, none, meta.chunk_size)
+    self.write_meta(info) catch e {
+      let _n = self.js.purge(self.stream, subject, 0, 0) catch e2 { 0 }
+      return e
+    }
+    // The old version's chunks.
+    match before {
+      some(old) -> if not old.deleted and old.nuid != "" {
+        let _n = self.js.purge(self.stream, self.chunk_subject(old.nuid), 0, 0)?
+      }
+      none -> {}
+    }
+    info
+  }
+
+  // The description replaces the previous one (Nats-Rollup).
+  private fn write_meta(self, info: ObjectInfo) -> ! {
+    let m = msg(self.meta_subject(info.name), object_json(info)).with_rollup("sub")
+    let _a = self.js.publish_msg(m)?
+  }
+
+  // An object's data, checked against its size and SHA-256. A link is
+  // followed.
+  fn get(self, name: String) -> Bytes! {
+    let info = self.get_info(name)?
+    match info.link {
+      some(l) -> {
+        if l.name == "" {
+          return Invalid("nats: {name} links to a whole bucket ({l.bucket}), not an object")
+        }
+        let other = self.js.object_store(l.bucket)?
+        return other.get(l.name)
+      }
+      none -> {}
+    }
+    if info.size == 0 {
+      return "".to_bytes()
+    }
+    let msgs = read_subject(self.js, self.stream, [self.chunk_subject(info.nuid)], "all", false)?
+    if msgs.len() == 0 {
+      return Failed("nats: object {name}'s data is missing", {"name": name})
+    }
+    var parts: List[Bytes] = []
+    for m in msgs {
+      parts.push(m.data)
+    }
+    let data = join_all(parts)
+    if data.len() != info.size or msgs.len() != info.chunks {
+      return Failed("nats: object {name} has {data.len()} bytes in {msgs.len()} chunks, its description says {info.size} in {info.chunks}", {"name": name})
+    }
+    if digest_of(data) != info.digest {
+      return Failed("nats: object {name}'s data doesn't match its SHA-256", {"name": name})
+    }
+    data
+  }
+
+  fn get_string(self, name: String) -> String! {
+    match self.get(name)?.to_string() {
+      some(t) -> t
+      none -> return Invalid("nats: object {name} isn't text")
+    }
+  }
+
+  // Writes an object's data to the file at `path`.
+  fn get_file(self, name: String, path: String) -> ! {
+    fs.write_bytes(path, self.get(name)?)
+  }
+
+  // An object's description; NotFound if it isn't there or was deleted.
+  fn get_info(self, name: String) -> ObjectInfo! {
+    let info = self.info_any(name)?
+    if info.deleted {
+      return NotFound("nats: object {name} not found", {"name": name})
+    }
+    info
+  }
+
+  // Its description, even if deleted.
+  private fn info_any(self, name: String) -> ObjectInfo! {
+    check_object_name(name)?
+    let m = self.js.direct_get_last(self.stream, self.meta_subject(name)) catch NotFound {
+      return NotFound("nats: object {name} not found", {"name": name})
+    }
+    object_info_of(m.text())
+  }
+
+  // Changes an object's name, description, headers or metadata (not its
+  // data). A new name must be free.
+  fn update_meta(self, name: String, meta: ObjectMeta) -> ! {
+    check_object_name(meta.name)?
+    let info = self.get_info(name)?
+    if meta.name != name {
+      match self.get_info(meta.name) {
+        ok(_) -> return Conflict("nats: object {meta.name} already exists", {"name": meta.name})
+        err(_) -> {}
+      }
+    }
+    var changed = info
+    changed.name = meta.name
+    changed.description = meta.description
+    changed.headers = meta.headers
+    changed.metadata = meta.metadata
+    self.write_meta(changed)?
+    if meta.name != name {
+      // The old name's description goes.
+      let _n = self.js.purge(self.stream, self.meta_subject(name), 0, 0)?
+    }
+  }
+
+  // Deletes an object: its data goes, a description marked deleted stays
+  // (watchers see it).
+  fn delete(self, name: String) -> ! {
+    let info = self.get_info(name)?
+    var gone = info
+    gone.deleted = true
+    gone.size = 0
+    gone.chunks = 0
+    gone.digest = ""
+    gone.modified = time.now().iso()
+    self.write_meta(gone)?
+    if info.nuid != "" {
+      let _n = self.js.purge(self.stream, self.chunk_subject(info.nuid), 0, 0)?
+    }
+  }
+
+  // An object that points to another, here or in another bucket.
+  fn add_link(self, name: String, target: ObjectInfo) -> ObjectInfo! {
+    check_object_name(name)?
+    if target.deleted {
+      return Invalid("nats: can't link to a deleted object ({target.name})")
+    }
+    match target.link {
+      some(_) -> return Invalid("nats: can't link to a link ({target.name})")
+      none -> {}
+    }
+    self.link_to(name, ObjectLink(target.bucket, target.name))
+  }
+
+  // An object that points to a whole bucket.
+  fn add_bucket_link(self, name: String, other: ObjectStore) -> ObjectInfo! {
+    check_object_name(name)?
+    self.link_to(name, ObjectLink(other.bucket, ""))
+  }
+
+  private fn link_to(self, name: String, l: ObjectLink) -> ObjectInfo! {
+    match self.get_info(name) {
+      ok(existing) -> match existing.link {
+        some(_) -> {}
+        none -> return Conflict("nats: object {name} already exists and isn't a link", {"name": name})
+      }
+      err(_) -> {}
+    }
+    let info = ObjectInfo(name, "", {}, {}, self.bucket, nuid(), 0, time.now().iso(), 0, "", false, l, 0)
+    self.write_meta(info)?
+    info
+  }
+
+  // Every object's description (deleted ones too, if `deleted`).
+  fn list(self) -> List[ObjectInfo]! {
+    self.list_all(false)
+  }
+
+  fn list_all(self, deleted: Bool) -> List[ObjectInfo]! {
+    var out: List[ObjectInfo] = []
+    for m in read_subject(self.js, self.stream, ["$O.{self.bucket}.M.>"], "last_per_subject", false)? {
+      let info = object_info_of(m.text())?
+      if deleted or not info.deleted {
+        out.push(info)
+      }
+    }
+    out
+  }
+
+  // Changes to the bucket's objects, as they happen: first each object's
+  // description.
+  fn watch(self) -> ObjectWatcher! {
+    self.watch_with(watch_options())
+  }
+
+  fn watch_with(self, o: KvWatchOptions) -> ObjectWatcher! {
+    // A watch over the descriptions, through the key-value machinery.
+    let kv = KeyValue(self.js, self.bucket, self.stream, "$O.{self.bucket}.M.")
+    let w = kv.watch_with(">", o)?
+    ObjectWatcher(w)
+  }
+
+  // No more changes, ever.
+  fn seal(self) -> ! {
+    var cfg = self.js.stream_info(self.stream)?.config
+    cfg.sealed = true
+    let _i = self.js.update_stream(cfg)?
+  }
+
+  fn status(self) -> ObjectStoreStatus! {
+    object_status_of(self.bucket, self.js.stream_info(self.stream)?)
+  }
+}
+
+// Changes to a bucket's objects.
+type ObjectWatcher {
+  kv: KvWatcher
+
+  // The next change (a description; deleted ones are marked).
+  fn next_within(self, ms: Int) -> ObjectInfo?! {
+    match self.kv.next_within(ms) {
+      some(e) -> object_info_of(e.text())?
+      none -> none
+    }
+  }
+
+  fn ready_within(self, ms: Int) -> Bool {
+    self.kv.ready.receive_within(ms) ?? false
+  }
+
+  fn stop(self) {
+    self.kv.stop()
+  }
+}
+
+// Reads every message a temporary consumer has on these subjects, from
+// start to end, in order.
+private fn read_subject(js: JetStream, stream: String, filters: List[String], policy: String, meta_only: Bool) -> List[Msg]! {
+  var c = ephemeral()
+  c.filter_subjects = filters
+  c.deliver_policy = policy
+  c.ack_policy = "none"
+  c.headers_only = meta_only
+  c.memory_storage = true
+  c.inactive_threshold_ms = 30_000
+  let info = js.add_consumer(stream, c)?
+  var out: List[Msg] = []
+  var left = info.pending
+  while left > 0 {
+    let got = js.fetch(stream, info.name, if left > 64 { 64 } else { left }, 5_000)?
+    if got.len() == 0 {
+      break
+    }
+    for m in got {
+      out.push(m)
+    }
+    left -= got.len()
+  }
+  js.delete_consumer(stream, info.name) catch e {}
+  out
+}
+
+// ================================================================ services
+//
+// A service answers requests on its endpoints, as NATS's micro framework
+// does: several copies share the work (a queue group), and any client can
+// find them and ask how they're doing on $SRV.PING, $SRV.INFO and
+// $SRV.STATS (all services, those of a name, or one copy by its id).
+
+type ServiceConfig {
+  // Letters, digits, - and _.
+  name: String
+  // Semantic version: 1.0.0, 2.1.0-beta.1...
+  version: String
+  description: String
+  metadata: Map[String, String]
+  // The queue group endpoints join unless they say otherwise ("q").
+  queue_group: String
+}
+
+fn service(name: String, version: String) -> ServiceConfig {
+  ServiceConfig(name, version, "", {}, "q")
+}
+
+type EndpointConfig {
+  name: String
+  // "" for the name itself.
+  subject: String
+  // "" for the service's (or group's) queue group.
+  queue_group: String
+  // Every copy gets every request: no queue group at all.
+  no_queue: Bool
+  metadata: Map[String, String]
+}
+
+fn endpoint(name: String) -> EndpointConfig {
+  EndpointConfig(name, "", "", false, {})
+}
+
+// A request to an endpoint.
+type Request {
+  msg: Msg
+  // Errors answered, for the endpoint's statistics.
+  errors: Channel[String]
+
+  fn subject(self) -> String {
+    self.msg.subject
+  }
+
+  fn data(self) -> Bytes {
+    self.msg.data
+  }
+
+  fn text(self) -> String {
+    self.msg.text()
+  }
+
+  fn header_value(self, name: String) -> String? {
+    self.msg.header_value(name)
+  }
+
+  fn headers(self) -> Map[String, List[String]] {
+    self.msg.headers
+  }
+
+  fn respond(self, text: String) -> ! {
+    self.msg.respond(text)
+  }
+
+  fn respond_bytes(self, data: Bytes) -> ! {
+    self.msg.respond_bytes(data)
+  }
+
+  // An answer with headers of its own.
+  fn respond_msg(self, m: Msg) -> ! {
+    self.msg.respond_msg(m)
+  }
+
+  // Answers with an error: its code and description in the headers
+  // Nats-Service-Error-Code and Nats-Service-Error.
+  fn error(self, code: String, description: String) -> ! {
+    self.error_with(code, description, "".to_bytes())
+  }
+
+  fn error_with(self, code: String, description: String, data: Bytes) -> ! {
+    if code == "" or description == "" {
+      return Invalid("nats: a service error needs a code and a description")
+    }
+    self.errors.send("{code}:{description}")
+    self.msg.respond_msg(msg_bytes("", data).set_header("Nats-Service-Error", description).set_header("Nats-Service-Error-Code", code))
+  }
+}
+
+type EndpointInfo {
+  name: String
+  subject: String
+  queue_group: String
+  metadata: Map[String, String]
+}
+
+type EndpointStats {
+  name: String
+  subject: String
+  queue_group: String
+  requests: Int
+  errors: Int
+  // "code:description" of the last error.
+  last_error: String
+  // Nanoseconds, all requests together and on average.
+  processing_time_ns: Int
+  average_processing_time_ns: Int
+}
+
+type ServiceInfo {
+  name: String
+  id: String
+  version: String
+  description: String
+  metadata: Map[String, String]
+  endpoints: List[EndpointInfo]
+}
+
+type ServiceStats {
+  name: String
+  id: String
+  version: String
+  metadata: Map[String, String]
+  // RFC 3339.
+  started: String
+  endpoints: List[EndpointStats]
+}
+
+// What a service's process is asked.
+enum SvcCmd {
+  AddEp(info: EndpointInfo, sub: Sub)
+  Did(subject: String, ns: Int, error: String)
+  AskInfo(reply: Channel[ServiceInfo])
+  AskStats(reply: Channel[ServiceStats])
+  AskJson(verb: String, reply: Channel[String])
+  Reset
+  Stop(reply: Channel[Bool])
+  IsStopped(reply: Channel[Bool])
+}
+
+type Service {
+  conn: Conn
+  box: Channel[SvcCmd]
+  id: String
+  name: String
+  queue_group: String
+
+  // An endpoint on the subject of its name; `handler` answers each
+  // request, one at a time.
+  fn add_endpoint(self, name: String, handler: fn(Request)) -> ! {
+    self.add_endpoint_with(endpoint(name), handler)
+  }
+
+  fn add_endpoint_with(self, e: EndpointConfig, handler: fn(Request)) -> ! {
+    start_endpoint(self, "", self.queue_group, e, handler)
+  }
+
+  // Endpoints under a subject prefix: group "orders", endpoint "create"
+  // answers on orders.create.
+  fn add_group(self, prefix: String) -> ServiceGroup {
+    ServiceGroup(self, prefix, self.queue_group)
+  }
+
+  fn add_group_with_queue(self, prefix: String, queue: String) -> ServiceGroup {
+    ServiceGroup(self, prefix, queue)
+  }
+
+  fn info(self) -> ServiceInfo {
+    let reply: Channel[ServiceInfo] = channel(1)
+    self.box.send(AskInfo(reply))
+    reply.receive_within(5_000) ?? ServiceInfo(self.name, self.id, "", "", {}, [])
+  }
+
+  fn stats(self) -> ServiceStats {
+    let reply: Channel[ServiceStats] = channel(1)
+    self.box.send(AskStats(reply))
+    reply.receive_within(5_000) ?? ServiceStats(self.name, self.id, "", {}, "", [])
+  }
+
+  // Counters back to zero.
+  fn reset(self) {
+    self.box.send(Reset)
+  }
+
+  // Stops answering: requests already received are answered first.
+  fn stop(self) {
+    let reply: Channel[Bool] = channel(1)
+    self.box.send(Stop(reply))
+    let _done = reply.receive()
+  }
+
+  fn stopped(self) -> Bool {
+    let reply: Channel[Bool] = channel(1)
+    self.box.send(IsStopped(reply))
+    reply.receive_within(5_000) ?? true
+  }
+}
+
+type ServiceGroup {
+  service: Service
+  prefix: String
+  queue_group: String
+
+  fn add_endpoint(self, name: String, handler: fn(Request)) -> ! {
+    self.add_endpoint_with(endpoint(name), handler)
+  }
+
+  fn add_endpoint_with(self, e: EndpointConfig, handler: fn(Request)) -> ! {
+    start_endpoint(self.service, self.prefix, self.queue_group, e, handler)
+  }
+
+  fn add_group(self, prefix: String) -> ServiceGroup {
+    ServiceGroup(self.service, "{self.prefix}.{prefix}", self.queue_group)
+  }
+}
+
+// Starts a service: its discovery subjects answer at once.
+fn add_service(conn: Conn, cfg: ServiceConfig) -> Service! {
+  check_service_name("a service", cfg.name)?
+  if not is_semver(cfg.version) {
+    return Invalid("nats: a service version is a semantic version (like 1.0.0), got {visible_subject(cfg.version)}")
+  }
+  if cfg.queue_group != "" {
+    check_subject(cfg.queue_group, false)?
+  }
+  let id = nuid()
+  let box: Channel[SvcCmd] = channel()
+  var subs: List[Sub] = []
+  for verb in ["PING", "INFO", "STATS"] {
+    for subject in ["$SRV.{verb}", "$SRV.{verb}.{cfg.name}", "$SRV.{verb}.{cfg.name}.{id}"] {
+      let sub = conn.subscribe(subject) catch e {
+        drain_all(subs)
+        return e
+      }
+      subs.push(sub)
+      spawn discovery(sub, verb, box)
+    }
+  }
+  spawn service_owner(cfg, id, conn, subs, box)
+  conn.flush()?
+  Service(conn, box, id, cfg.name, cfg.queue_group)
+}
+
+// `what` with its article: "a service", "an endpoint".
+private fn check_service_name(what: String, name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: {what} needs a name")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+    if not ok {
+      return Invalid("nats: {what}'s name has only letters, digits, - and _: {visible_subject(name)}")
+    }
+  }
+}
+
+private fn drain_all(subs: List[Sub]) {
+  for s in subs {
+    s.drain() catch e {}
+  }
+}
+
+// MAJOR.MINOR.PATCH, numbers without leading zeros, then an optional
+// -prerelease and +build of letters, digits, dots and dashes.
+private fn is_semver(v: String) -> Bool {
+  var core = v
+  let plus = v.find("+") ?? -1
+  if plus >= 0 {
+    if not ident_chars(v.slice(plus + 1, v.len())) {
+      return false
+    }
+    core = v.slice(0, plus)
+  }
+  let dash = core.find("-") ?? -1
+  if dash >= 0 {
+    if not ident_chars(core.slice(dash + 1, core.len())) {
+      return false
+    }
+    core = core.slice(0, dash)
+  }
+  let parts = core.split(".")
+  if parts.len() != 3 {
+    return false
+  }
+  for p in parts {
+    if p == "" or (p.len() > 1 and p.starts_with("0")) {
+      return false
+    }
+    for i in 0..p.len() {
+      if p.byte(i) < 48 or p.byte(i) > 57 {
+        return false
+      }
+    }
+  }
+  true
+}
+
+private fn ident_chars(s: String) -> Bool {
+  if s == "" or s.starts_with(".") or s.ends_with(".") or s.contains("..") {
+    return false
+  }
+  for i in 0..s.len() {
+    let b = s.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 46
+    if not ok {
+      return false
+    }
+  }
+  true
+}
+
+private fn start_endpoint(svc: Service, prefix: String, group_queue: String, e: EndpointConfig, handler: fn(Request)) -> ! {
+  check_service_name("an endpoint", e.name)?
+  var subject = if e.subject == "" { e.name } else { e.subject }
+  if prefix != "" {
+    subject = "{prefix}.{subject}"
+  }
+  check_subject(subject, true)?
+  var queue = if e.queue_group == "" { group_queue } else { e.queue_group }
+  if e.no_queue {
+    queue = ""
+  }
+  let sub = if queue == "" { svc.conn.subscribe(subject)? } else { svc.conn.queue_subscribe(subject, queue)? }
+  svc.box.send(AddEp(EndpointInfo(e.name, subject, queue, e.metadata), sub))
+  spawn serve_endpoint(subject, sub, handler, svc.box)
+  // Ready when it returns: the server has the subscription.
+  svc.conn.flush()?
+}
+
+// An endpoint's process: one request at a time, timed.
+private fn serve_endpoint(subject: String, sub: Sub, handler: fn(Request), box: Channel[SvcCmd]) {
+  let errors: Channel[String] = channel()
+  for m in sub.messages {
+    let started = time.now()
+    handler(Request(m, errors))
+    var last = ""
+    while true {
+      match errors.receive_within(0) {
+        some(err) -> last = err
+        none -> break
+      }
+    }
+    box.send(Did(subject, started.since().ns, last))
+  }
+}
+
+// A discovery subject's process: asks the service, answers in JSON.
+private fn discovery(sub: Sub, verb: String, box: Channel[SvcCmd]) {
+  for m in sub.messages {
+    let reply: Channel[String] = channel(1)
+    box.send(AskJson(verb, reply))
+    m.respond(reply.receive() ?? "") catch e {}
+  }
+}
+
+private fn ping_json(i: ServiceInfo) -> String {
+  obj()
+    .raw("type", json.encode("io.nats.micro.v1.ping_response"))
+    .raw("name", json.encode(i.name))
+    .raw("id", json.encode(i.id))
+    .raw("version", json.encode(i.version))
+    .raw("metadata", json.encode(i.metadata))
+    .done()
+}
+
+private fn info_json(i: ServiceInfo) -> String {
+  var eps: List[String] = []
+  for e in i.endpoints {
+    eps.push(obj().raw("name", json.encode(e.name)).raw("subject", json.encode(e.subject)).raw("queue_group", json.encode(e.queue_group)).raw("metadata", json.encode(e.metadata)).done())
+  }
+  obj()
+    .raw("type", json.encode("io.nats.micro.v1.info_response"))
+    .raw("name", json.encode(i.name))
+    .raw("id", json.encode(i.id))
+    .raw("version", json.encode(i.version))
+    .raw("metadata", json.encode(i.metadata))
+    .raw("description", json.encode(i.description))
+    .raw("endpoints", "[" + eps.join(",") + "]")
+    .done()
+}
+
+private fn stats_json(s: ServiceStats) -> String {
+  var eps: List[String] = []
+  for e in s.endpoints {
+    eps.push(obj()
+      .raw("name", json.encode(e.name))
+      .raw("subject", json.encode(e.subject))
+      .raw("queue_group", json.encode(e.queue_group))
+      .raw("num_requests", "{e.requests}")
+      .raw("num_errors", "{e.errors}")
+      .raw("last_error", json.encode(e.last_error))
+      .raw("processing_time", "{e.processing_time_ns}")
+      .raw("average_processing_time", "{e.average_processing_time_ns}")
+      .done())
+  }
+  obj()
+    .raw("type", json.encode("io.nats.micro.v1.stats_response"))
+    .raw("name", json.encode(s.name))
+    .raw("id", json.encode(s.id))
+    .raw("version", json.encode(s.version))
+    .raw("metadata", json.encode(s.metadata))
+    .raw("started", json.encode(s.started))
+    .raw("endpoints", "[" + eps.join(",") + "]")
+    .done()
+}
+
+// The service's process: its endpoints and their counters.
+private fn service_owner(cfg: ServiceConfig, id: String, conn: Conn, discovery_subs: List[Sub], box: Channel[SvcCmd]) {
+  let started = time.now().iso()
+  var infos: List[EndpointInfo] = []
+  var stats: List[EndpointStats] = []
+  var subs = discovery_subs
+  var stopped = false
+  for cmd in box {
+    match cmd {
+      AddEp(info, sub) -> {
+        if stopped {
+          sub.unsubscribe() catch e {}
+        } else {
+          infos.push(info)
+          stats.push(EndpointStats(info.name, info.subject, info.queue_group, 0, 0, "", 0, 0))
+          subs.push(sub)
+        }
+      }
+      Did(subject, ns, error) -> {
+        var i = 0
+        while i < stats.len() {
+          if stats[i].subject == subject {
+            var s = stats[i]
+            s.requests += 1
+            s.processing_time_ns += ns
+            s.average_processing_time_ns = s.processing_time_ns / s.requests
+            if error != "" {
+              s.errors += 1
+              s.last_error = error
+            }
+            stats[i] = s
+          }
+          i += 1
+        }
+      }
+      AskInfo(reply) -> reply.send(ServiceInfo(cfg.name, id, cfg.version, cfg.description, cfg.metadata, infos))
+      AskStats(reply) -> reply.send(ServiceStats(cfg.name, id, cfg.version, cfg.metadata, started, stats))
+      AskJson(verb, reply) -> {
+        let info = ServiceInfo(cfg.name, id, cfg.version, cfg.description, cfg.metadata, infos)
+        let text = match verb {
+          "PING" -> ping_json(info)
+          "INFO" -> info_json(info)
+          _ -> stats_json(ServiceStats(cfg.name, id, cfg.version, cfg.metadata, started, stats))
+        }
+        reply.send(text)
+      }
+      Reset -> {
+        var fresh: List[EndpointStats] = []
+        for s in stats {
+          fresh.push(EndpointStats(s.name, s.subject, s.queue_group, 0, 0, "", 0, 0))
+        }
+        stats = fresh
+      }
+      Stop(reply) -> {
+        if not stopped {
+          stopped = true
+          // Requests already received are answered before it ends.
+          drain_all(subs)
+        }
+        reply.send(true)
+      }
+      IsStopped(reply) -> reply.send(stopped)
+    }
+  }
+}

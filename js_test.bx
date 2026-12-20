@@ -1,0 +1,446 @@
+// JetStream against a real NATS server. Run with ./test.sh (Docker).
+//
+// Each test uses its own stream, removed first in case an earlier run
+// stopped halfway.
+
+import nats
+import time
+
+// ---------------------------------------------------------------- helpers
+
+fn js() -> nats.JetStream {
+  let nc = nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+  nats.jetstream(nc)
+}
+
+fn fresh(j: nats.JetStream, name: String, subjects: List[String]) -> nats.StreamConfig {
+  j.delete_stream(name) catch e {}
+  nats.stream(name, subjects)
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    _ -> "other"
+  }
+}
+
+// ---------------------------------------------------------------- streams
+
+fn test_a_stream_is_created_read_and_removed() -> ! {
+  let j = js()
+  var cfg = fresh(j, "JS_ORDERS", ["js.orders.>"])
+  cfg.description = "Orders from Montreal"
+  cfg.max_age_ms = 3_600_000
+  cfg.max_msgs_per_subject = 10
+  cfg.metadata = {"team": "quebec"}
+  let info = j.add_stream(cfg)?
+  assert_eq(info.config.name, "JS_ORDERS")
+  assert_eq(info.config.description, "Orders from Montreal")
+  assert_eq(info.config.max_age_ms, 3_600_000)
+  assert_eq(info.config.max_msgs_per_subject, 10)
+  assert_eq(info.config.metadata["team"] ?? "", "quebec")
+  assert_eq(info.config.storage, "file")
+  assert_eq(info.state.messages, 0)
+  // The same settings again: fine. Other settings: Conflict.
+  let _same = j.add_stream(cfg)?
+  var other = cfg
+  other.max_msgs = 5
+  match j.add_stream(other) {
+    ok(_) -> return Failed("created twice with other settings")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  // Updating changes it.
+  let changed = j.update_stream(other)?
+  assert_eq(changed.config.max_msgs, 5)
+  assert_eq(j.stream_names("js.orders.new")?.join(","), ["JS_ORDERS"].join(","))
+  var found = false
+  for s in j.streams()? {
+    if s.config.name == "JS_ORDERS" {
+      found = true
+    }
+  }
+  assert_eq(found, true)
+  j.delete_stream("JS_ORDERS")?
+  match j.stream_info("JS_ORDERS") {
+    ok(_) -> return Failed("still there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  match j.update_stream(other) {
+    ok(_) -> return Failed("updated a stream that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  // create_or_update creates it when it isn't there.
+  let made = j.create_or_update_stream(other)?
+  assert_eq(made.config.max_msgs, 5)
+  j.delete_stream("JS_ORDERS")?
+}
+
+fn test_names_are_checked() {
+  let j = js()
+  for bad in ["", "a.b", "a b", "a*", "a>", "a/b"] {
+    match j.stream_info(bad) {
+      ok(_) -> panic("accepted {bad}")
+      err(e) -> assert_eq(kind_of(e), "Invalid")
+    }
+  }
+}
+
+// ---------------------------------------------------------------- publishing
+
+fn test_publishing_is_acknowledged() -> ! {
+  let j = js()
+  var cfg = fresh(j, "JS_PUB", ["js.pub.>"])
+  cfg.duplicate_window_ms = 60_000
+  let _s = j.add_stream(cfg)?
+  let a = j.publish("js.pub.a", "first")?
+  assert_eq(a.stream, "JS_PUB")
+  assert_eq(a.seq, 1)
+  assert_eq(a.duplicate, false)
+  let b = j.publish_bytes("js.pub.b", "second".to_bytes())?
+  assert_eq(b.seq, 2)
+  // The same id twice: stored once.
+  let c = j.publish_msg(nats.msg("js.pub.a", "third").with_msg_id("order-17"))?
+  let again = j.publish_msg(nats.msg("js.pub.a", "third").with_msg_id("order-17"))?
+  assert_eq(c.seq, 3)
+  assert_eq(again.seq, 3)
+  assert_eq(again.duplicate, true)
+  // Expectations.
+  let d = j.publish_msg(nats.msg("js.pub.a", "fourth").expect_last_seq(3).expect_stream("JS_PUB"))?
+  assert_eq(d.seq, 4)
+  match j.publish_msg(nats.msg("js.pub.a", "late").expect_last_seq(3)) {
+    ok(_) -> return Failed("stored after a wrong last sequence")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  match j.publish_msg(nats.msg("js.pub.b", "x").expect_last_subject_seq(1)) {
+    ok(_) -> return Failed("stored after a wrong subject sequence")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  let e2 = j.publish_msg(nats.msg("js.pub.b", "x").expect_last_subject_seq(2))?
+  assert_eq(e2.seq, 5)
+  let f = j.publish_msg(nats.msg("js.pub.b", "y").expect_last_msg_id(""))?
+  assert_eq(f.seq, 6)
+  match j.publish_msg(nats.msg("js.pub.b", "z").expect_stream("ELSEWHERE")) {
+    ok(_) -> return Failed("stored in the wrong stream")
+    err(e) -> assert_eq(["Invalid", "Conflict"].join(",").contains(kind_of(e)), true)
+  }
+  // Nothing stores this subject.
+  match j.publish("js.nowhere", "x") {
+    ok(_) -> return Failed("acknowledged without a stream")
+    err(e) -> assert_eq(e.fields["no_responders"] ?? "", "yes")
+  }
+  j.delete_stream("JS_PUB")?
+}
+
+fn test_publishing_without_waiting() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_ASYNC", ["js.async.>"]))?
+  var futures: List[nats.PubAckFuture] = []
+  for i in 0..50 {
+    futures.push(j.publish_async(nats.msg("js.async.n", "{i}")))
+  }
+  var seqs: List[Int] = []
+  for f in futures {
+    seqs.push(f.wait()?.seq)
+  }
+  assert_eq(seqs.len(), 50)
+  assert_eq(j.stream_info("JS_ASYNC")?.state.messages, 50)
+  j.delete_stream("JS_ASYNC")?
+}
+
+// ---------------------------------------------------------------- stored messages
+
+fn test_stored_messages_are_read_and_removed() -> ! {
+  let j = js()
+  var cfg = fresh(j, "JS_GET", ["js.get.>"])
+  cfg.allow_direct = true
+  let _s = j.add_stream(cfg)?
+  let _a = j.publish_msg(nats.msg("js.get.ca", "Montreal").set_header("City", "QC"))?
+  let _b = j.publish("js.get.us", "Boston")?
+  let _c = j.publish("js.get.ca", "Quebec")?
+  let first = j.get_msg("JS_GET", 1)?
+  assert_eq(first.subject, "js.get.ca")
+  assert_eq(first.text(), "Montreal")
+  assert_eq(first.header_value("City") ?? "", "QC")
+  assert_eq(first.time != "", true)
+  assert_eq(j.get_last_msg("JS_GET", "js.get.ca")?.text(), "Quebec")
+  assert_eq(j.get_next_msg("JS_GET", 2, "js.get.ca")?.seq, 3)
+  assert_eq(j.direct_get("JS_GET", 2)?.text(), "Boston")
+  let last = j.direct_get_last("JS_GET", "js.get.ca")?
+  assert_eq(last.seq, 3)
+  assert_eq(last.header_value("Nats-Sequence") ?? "gone", "gone")
+  assert_eq(j.direct_get("JS_GET", 1)?.header_value("City") ?? "", "QC")
+  assert_eq(j.direct_get_next("JS_GET", 2, "js.get.ca")?.text(), "Quebec")
+  match j.get_msg("JS_GET", 99) {
+    ok(_) -> return Failed("read a message that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  match j.direct_get("JS_GET", 99) {
+    ok(_) -> return Failed("read a message that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  j.delete_msg("JS_GET", 1, false)?
+  j.delete_msg("JS_GET", 2, true)?
+  match j.get_msg("JS_GET", 1) {
+    ok(_) -> return Failed("still there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  let st = j.stream_info("JS_GET")?.state
+  assert_eq(st.messages, 1)
+  assert_eq(st.first_seq, 3)
+  j.delete_stream("JS_GET")?
+}
+
+fn test_purging() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_PURGE", ["js.purge.>"]))?
+  for i in 0..5 {
+    let _a = j.publish("js.purge.a", "{i}")?
+    let _b = j.publish("js.purge.b", "{i}")?
+  }
+  let counts = j.stream_subjects("JS_PURGE", ">")?
+  assert_eq(counts["js.purge.a"] ?? 0, 5)
+  assert_eq(counts["js.purge.b"] ?? 0, 5)
+  assert_eq(j.purge("JS_PURGE", "js.purge.a", 2, 0)?, 3)
+  // Before sequence 4, only js.purge.b's first is left (seq 2).
+  assert_eq(j.purge("JS_PURGE", "", 0, 4)?, 1)
+  match j.purge("JS_PURGE", "", 1, 1) {
+    ok(_) -> return Failed("kept and cut at once")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  assert_eq(j.purge_stream("JS_PURGE")?, 6)
+  assert_eq(j.stream_info("JS_PURGE")?.state.messages, 0)
+  j.delete_stream("JS_PURGE")?
+}
+
+fn test_the_account() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_ACCOUNT", ["js.account"]))?
+  let a = j.account_info()?
+  assert_eq(a.streams >= 1, true)
+  assert_eq(a.api_total > 0, true)
+  assert_eq(a.limits.max_streams, -1)
+  j.delete_stream("JS_ACCOUNT")?
+}
+
+// ---------------------------------------------------------------- consumers
+
+fn test_a_consumer_fetches_and_acknowledges() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_WORK", ["js.work.>"]))?
+  for i in 1..6 {
+    let _p = j.publish("js.work.job", "job {i}")?
+  }
+  var cfg = nats.consumer("workers")
+  cfg.ack_wait_ms = 1_000
+  cfg.filter_subjects = ["js.work.job"]
+  cfg.description = "Billing in Quebec City"
+  let info = j.add_consumer("JS_WORK", cfg)?
+  assert_eq(info.name, "workers")
+  assert_eq(info.config.durable, true)
+  assert_eq(info.config.ack_wait_ms, 1_000)
+  assert_eq(info.config.filter_subjects.join(","), ["js.work.job"].join(","))
+  assert_eq(info.pending, 5)
+  let batch = j.fetch("JS_WORK", "workers", 3, 1_000)?
+  assert_eq(batch.len(), 3)
+  assert_eq(batch[0].text(), "job 1")
+  let meta = batch[0].metadata()?
+  assert_eq(meta.stream, "JS_WORK")
+  assert_eq(meta.consumer, "workers")
+  assert_eq(meta.stream_seq, 1)
+  assert_eq(meta.consumer_seq, 1)
+  assert_eq(meta.delivered, 1)
+  assert_eq(meta.pending, 4)
+  assert_eq(meta.timestamp_ns > 0, true)
+  batch[0].ack()?
+  batch[1].ack_sync()?
+  batch[2].nak()?
+  // The one not acknowledged comes again (the server may send the next
+  // ones first: a nak takes a moment to reach the consumer), and the rest.
+  let next = j.fetch("JS_WORK", "workers", 10, 500)?
+  assert_eq(next.len(), 3)
+  var texts: List[String] = []
+  for m in next {
+    texts.push(m.text())
+    let meta = m.metadata()?
+    if m.text() == "job 3" {
+      assert_eq(meta.delivered, 2)
+      m.term()?
+    } else if m.text() == "job 4" {
+      m.in_progress()?
+      m.ack()?
+    } else {
+      m.nak_after(200)?
+    }
+  }
+  assert_eq(texts.join(",").contains("job 3"), true)
+  assert_eq(j.fetch_no_wait("JS_WORK", "workers", 10)?.len(), 0)
+  time.sleep(400)
+  let later = j.fetch_no_wait("JS_WORK", "workers", 10)?
+  assert_eq(later.len(), 1)
+  later[0].term_because("not for us")?
+  assert_eq(j.fetch("JS_WORK", "workers", 5, 200)?.len(), 0)
+  let after = j.consumer_info("JS_WORK", "workers")?
+  assert_eq(after.ack_pending, 0)
+  assert_eq(after.pending, 0)
+  assert_eq(after.delivered.stream_seq, 5)
+  assert_eq(j.consumer_names("JS_WORK")?.join(","), ["workers"].join(","))
+  assert_eq(j.consumers("JS_WORK")?.len(), 1)
+  // The same settings again: fine. Others: Conflict; update changes it.
+  let _same = j.add_consumer("JS_WORK", cfg)?
+  var other = cfg
+  other.ack_wait_ms = 2_000
+  match j.add_consumer("JS_WORK", other) {
+    ok(_) -> return Failed("created twice with other settings")
+    err(e) -> assert_eq(kind_of(e), "Conflict")
+  }
+  assert_eq(j.update_consumer("JS_WORK", other)?.config.ack_wait_ms, 2_000)
+  j.delete_consumer("JS_WORK", "workers")?
+  match j.consumer_info("JS_WORK", "workers") {
+    ok(_) -> return Failed("still there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  match j.update_consumer("JS_WORK", other) {
+    ok(_) -> return Failed("updated a consumer that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  assert_eq(j.create_or_update_consumer("JS_WORK", other)?.name, "workers")
+  j.delete_stream("JS_WORK")?
+}
+
+fn test_ephemeral_consumers_and_start_points() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_EPH", ["js.eph.>"]))?
+  for i in 1..5 {
+    let _p = j.publish("js.eph.n", "{i}")?
+  }
+  var cfg = nats.ephemeral()
+  cfg.deliver_policy = "by_start_sequence"
+  cfg.opt_start_seq = 3
+  cfg.ack_policy = "none"
+  let info = j.add_consumer("JS_EPH", cfg)?
+  assert_eq(info.config.durable, false)
+  assert_eq(info.name != "", true)
+  let got = j.fetch("JS_EPH", info.name, 10, 300)?
+  assert_eq(got.len(), 2)
+  assert_eq(got[0].text(), "3")
+  var last = nats.ephemeral()
+  last.deliver_policy = "last"
+  let l = j.add_consumer("JS_EPH", last)?
+  assert_eq(j.fetch("JS_EPH", l.name, 10, 300)?[0].text(), "4")
+  var durable_without_name = nats.consumer("")
+  durable_without_name.durable = true
+  match j.add_consumer("JS_EPH", durable_without_name) {
+    ok(_) -> return Failed("a durable consumer without a name")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  j.delete_stream("JS_EPH")?
+}
+
+fn test_pausing_a_consumer() -> ! {
+  let nc = nats.connect("nats://binx:binx-secret@localhost:54222")?
+  // Pausing came with NATS 2.11 (the pretend server tests the rest).
+  let v = nc.info().version.split(".")
+  if (v[0].to_int() ?? 0) == 2 and (v[1].to_int() ?? 0) < 11 {
+    return
+  }
+  let j = nats.jetstream(nc)
+  let _s = j.add_stream(fresh(j, "JS_PAUSE", ["js.pause"]))?
+  let _c = j.add_consumer("JS_PAUSE", nats.consumer("slow"))?
+  let until = time.now().add_seconds(60).iso()
+  assert_eq(j.pause_consumer("JS_PAUSE", "slow", until)?, true)
+  let info = j.consumer_info("JS_PAUSE", "slow")?
+  assert_eq(info.paused, true)
+  assert_eq(info.pause_remaining_ms > 0, true)
+  assert_eq(j.resume_consumer("JS_PAUSE", "slow")?, true)
+  assert_eq(j.consumer_info("JS_PAUSE", "slow")?.paused, false)
+  j.delete_stream("JS_PAUSE")?
+}
+
+fn test_fetch_refusals() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_REFUSE", ["js.refuse"]))?
+  match j.fetch("JS_REFUSE", "nobody", 1, 300) {
+    ok(_) -> return Failed("fetched from a consumer that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  let _c = j.add_consumer("JS_REFUSE", nats.consumer("c"))?
+  match j.fetch("JS_REFUSE", "c", 0, 300) {
+    ok(_) -> return Failed("fetched nothing")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  match j.fetch("JS_REFUSE", "c", 1, 0) {
+    ok(_) -> return Failed("fetched without waiting")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  match nats.msg("x", "y").ack() {
+    ok -> return Failed("acknowledged a plain message")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  match nats.msg("x", "y").metadata() {
+    ok(_) -> return Failed("metadata of a plain message")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  j.delete_stream("JS_REFUSE")?
+}
+
+// ---------------------------------------------------------------- reading continuously
+
+fn test_consuming_continuously() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_FLOW", ["js.flow"]))?
+  let _c = j.add_consumer("JS_FLOW", nats.consumer("reader"))?
+  var o = nats.consume_options()
+  o.batch = 10
+  o.expires_ms = 2_000
+  o.heartbeat_ms = 500
+  let p = j.consume_with("JS_FLOW", "reader", o)?
+  for i in 0..35 {
+    let _a = j.publish("js.flow", "{i}")?
+  }
+  var seen = 0
+  while seen < 35 {
+    let m = match p.next_within(5_000) {
+      some(v) -> v
+      none -> return Failed("only {seen} of 35 came")
+    }
+    assert_eq(m.text(), "{seen}")
+    m.ack()?
+    seen += 1
+  }
+  // Quiet for longer than a request lasts: it keeps asking.
+  time.sleep(2_500)
+  let _late = j.publish("js.flow", "late")?
+  assert_eq((p.next_within(5_000) ?? nats.msg("", "none")).text(), "late")
+  p.stop()
+  assert_eq((p.next_within(100) ?? nats.msg("", "none")).text(), "none")
+  match j.consume("JS_FLOW", "nobody") {
+    ok(_) -> return Failed("consumed from a consumer that isn't there")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  o.heartbeat_ms = 1_500
+  match j.consume_with("JS_FLOW", "reader", o) {
+    ok(_) -> return Failed("a heartbeat longer than half the expiry")
+    err(e) -> assert_eq(kind_of(e), "Invalid")
+  }
+  j.delete_stream("JS_FLOW")?
+}
+
+fn test_consuming_ends_when_the_consumer_goes() -> ! {
+  let j = js()
+  let _s = j.add_stream(fresh(j, "JS_GONE", ["js.gone"]))?
+  let _c = j.add_consumer("JS_GONE", nats.consumer("reader"))?
+  var o = nats.consume_options()
+  o.expires_ms = 2_000
+  o.heartbeat_ms = 500
+  let p = j.consume_with("JS_GONE", "reader", o)?
+  time.sleep(200)
+  j.delete_consumer("JS_GONE", "reader")?
+  assert_eq((p.next_within(5_000) ?? nats.msg("", "none")).text(), "none")
+  assert_eq((p.ended.receive_within(1_000) ?? "").contains("deleted"), true)
+  p.stop()
+  j.delete_stream("JS_GONE")?
+}
