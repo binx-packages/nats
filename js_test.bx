@@ -330,7 +330,7 @@ fn test_ephemeral_consumers_and_start_points() -> ! {
   var last = nats.ephemeral()
   last.deliver_policy = "last"
   let l = j.add_consumer("JS_EPH", last)?
-  assert_eq(j.fetch("JS_EPH", l.name, 10, 300)? [0].text(), "4")
+  assert_eq(j.fetch("JS_EPH", l.name, 10, 300)?[0].text(), "4")
   var durable_without_name = nats.consumer("")
   durable_without_name.durable = true
   match j.add_consumer("JS_EPH", durable_without_name) {
