@@ -2790,7 +2790,6 @@ private fn connect_json(cfg: Config, info: Info) -> String! {
   "\{" + fields.join(",") + "}"
 }
 
-
 // ================================================================ NKeys and credentials
 
 /*

@@ -1080,7 +1080,6 @@ fn test_a_server_that_keeps_talking_cant_hold_connect() -> ! {
   assert_eq(time.now_ms() - started < 3_000, true)
 }
 
-
 // ================================================================ pongs
 
 // Greets, then sends a PONG nobody asked for, and a PING after it: the

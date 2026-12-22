@@ -50,7 +50,6 @@ fn scratch(name: String, text: String) -> String {
   path
 }
 
-
 // ================================================================ logging in
 
 fn test_an_nkey_seed_file() {
@@ -80,7 +79,6 @@ fn test_a_server_without_a_nonce() {
   // The token server asks for no signature: the key goes without one.
   assert_eq(round_trip("nats://montreal-token@127.0.0.1:54225", "nkey_seed_file=testdata/user.nk") ?? "failed", "order 42")
 }
-
 
 // ================================================================ wrong files and settings
 
@@ -120,7 +118,6 @@ fn test_settings_that_dont_go_together() {
     err(e) -> assert_eq(e.message, "nats: user_jwt_file needs nkey_seed_file, the seed that signs for it")
   }
 }
-
 
 // ================================================================ keys
 
