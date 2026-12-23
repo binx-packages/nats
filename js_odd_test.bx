@@ -30,7 +30,7 @@ type Wire {
 
   // The next line, without its \r\n; "" once the client closed.
   fn line(self) -> String {
-    self.lines.receive_within(5_000) ?? ""
+    self.lines.receive_within(5_000).value() ?? ""
   }
 
   // Lines until one starts with `prefix` (that one included).
@@ -465,7 +465,7 @@ fn test_consuming_through_odd_answers() -> ! {
   let gone = j.consume_with("S", "GONE", o)?
   assert_eq((gone.next() ?? nats.msg("", "nothing")).text(), "one")
   assert_eq((gone.next() ?? nats.msg("", "ended")).text(), "ended")
-  assert_eq((gone.ended.receive_within(1_000) ?? ""), "nats: JetStream: the consumer was deleted")
+  assert_eq((gone.ended.receive_within(1_000).value() ?? ""), "nats: JetStream: the consumer was deleted")
   match j.consume_with("S", "C", nats.ConsumeOptions(0, 0, 400, 100)) {
     ok(_) -> return Failed("asked for no messages")
     err(e) -> assert_eq(kind_of(e), "Invalid")
@@ -483,7 +483,7 @@ fn test_a_consumer_closed_with_its_connection() -> ! {
   let p = j.consume_with("S", "SILENT", o)?
   nc.close()
   assert_eq((p.next_within(2_000) ?? nats.msg("", "ended")).text(), "ended")
-  assert_eq((p.ended.receive_within(1_000) ?? "").contains("ended"), true)
+  assert_eq((p.ended.receive_within(1_000).value() ?? "").contains("ended"), true)
 }
 
 // ================================================================ watching keys
@@ -661,7 +661,7 @@ fn test_an_ordered_consumer_that_keeps_losing_messages() -> ! {
   var o = nats.ordered()
   o.max_resets = 0
   let c = js_on(25915, "").ordered_consumer("S", o)?
-  assert_eq(c.ended.receive_within(5_000) ?? "", "nats: the ordered consumer was reset more than 0 times")
+  assert_eq(c.ended.receive_within(5_000).value() ?? "", "nats: the ordered consumer was reset more than 0 times")
 }
 
 /*
@@ -701,6 +701,6 @@ fn test_a_stalled_push_consumer_is_told_to_go_on() -> ! {
   let answered: Channel[String] = channel(1)
   spawn stalled_server(l, answered)
   let p = js_on(25916, "").push_consume("S", "P")?
-  assert_eq(answered.receive_within(5_000) ?? "", "$JS.FC.S.resume")
+  assert_eq(answered.receive_within(5_000).value() ?? "", "$JS.FC.S.resume")
   p.stop()
 }

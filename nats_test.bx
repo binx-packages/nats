@@ -205,7 +205,7 @@ fn test_a_request_gets_its_answer() -> ! {
   }
   var answers = 0
   for i in 0..10 {
-    let a = done.receive_within(5_000) ?? "late"
+    let a = done.receive_within(5_000).value() ?? "late"
     if a.starts_with("hello, ") {
       answers += 1
     }
@@ -380,7 +380,7 @@ fn test_draining_a_subscription_loses_nothing() -> ! {
   let reader: Channel[Int] = channel()
   spawn count_all(sub, reader)
   sub.drain()?
-  assert_eq(reader.receive_within(5_000) ?? -1, 100)
+  assert_eq(reader.receive_within(5_000).value() ?? -1, 100)
   match sub.drain() {
     ok -> panic("drained twice")
     err(e) -> assert_eq(e.message, "nats: the subscription has ended")
@@ -406,7 +406,7 @@ fn test_draining_the_connection_loses_nothing() -> ! {
     nc.publish(subject, "{i}")?
   }
   nc.drain()?
-  assert_eq(reader.receive_within(5_000) ?? -1, 200)
+  assert_eq(reader.receive_within(5_000).value() ?? -1, 200)
   assert_eq(nc.status(), "closed")
   assert_eq(nc.is_closed(), true)
   // After it: refused.
@@ -460,7 +460,7 @@ fn test_new_subscriptions_are_refused_while_draining() -> ! {
     ok(_) -> panic("subscribed while draining")
     err(e) -> assert_eq(e.fields["draining"] ?? "", "yes")
   }
-  assert_eq(reader.receive_within(5_000) ?? -1, 20)
+  assert_eq(reader.receive_within(5_000).value() ?? -1, 20)
 }
 
 fn drain_it(nc: nats.Conn) {
@@ -522,7 +522,7 @@ fn test_a_slow_subscription_drops_past_its_limits() -> ! {
   assert_eq(p.dropped >= 44, true)
   var slow = ""
   while slow == "" {
-    match events.receive_within(5_000) {
+    match events.receive_within(5_000).value() {
       some(e) -> {
         match e {
           SlowConsumer(s) -> slow = s
@@ -660,7 +660,7 @@ fn test_what_a_user_may_not_do_is_reported() -> ! {
   nc.publish("forbidden.orders", "no")?
   var said = ""
   while said == "" {
-    match events.receive_within(5_000) {
+    match events.receive_within(5_000).value() {
       some(e) -> {
         match e {
           ServerError(text) -> said = text

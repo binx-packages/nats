@@ -2,5 +2,11 @@
   "name": "nats_examples",
   "dependencies": {
     "nats": ".."
+  },
+  "permissions": {
+    "nats": [
+      "network",
+      "files"
+    ]
   }
 }

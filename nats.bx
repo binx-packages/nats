@@ -779,7 +779,7 @@ type Conn {
       trace_end(self, token, e.message)
       return e
     }
-    match reply.receive_within(ms) {
+    match reply.receive_within(ms).value() {
       some(answer) -> {
         let a = answer catch e {
           trace_end(self, token, e.message)
@@ -862,7 +862,7 @@ type Conn {
   fn status(self) -> String {
     let reply: Channel[String] = channel()
     self.box.send(Status(reply))
-    reply.receive_within(5_000) ?? "closed"
+    reply.receive_within(5_000).value() ?? "closed"
   }
 
   fn is_connected(self) -> Bool {
@@ -876,21 +876,21 @@ type Conn {
   fn stats(self) -> Stats {
     let reply: Channel[Stats] = channel()
     self.box.send(Counts(reply))
-    reply.receive_within(5_000) ?? Stats(0, 0, 0, 0, 0)
+    reply.receive_within(5_000).value() ?? Stats(0, 0, 0, 0, 0)
   }
 
   // The server connected to now ("nats://host:port"), or "" while down.
   fn connected_url(self) -> String {
     let reply: Channel[String] = channel()
     self.box.send(Where(reply))
-    reply.receive_within(5_000) ?? ""
+    reply.receive_within(5_000).value() ?? ""
   }
 
   // The servers known: given, and announced by the cluster.
   fn servers(self) -> List[String] {
     let reply: Channel[List[String]] = channel()
     self.box.send(Known(reply))
-    reply.receive_within(5_000) ?? []
+    reply.receive_within(5_000).value() ?? []
   }
 
   // What the server connected to says about itself (its INFO): after a
@@ -898,7 +898,7 @@ type Conn {
   fn info(self) -> Info {
     let reply: Channel[Info] = channel()
     self.box.send(About(reply))
-    reply.receive_within(5_000) ?? self.first
+    reply.receive_within(5_000).value() ?? self.first
   }
 
   // The largest message the server takes, in bytes.
@@ -951,11 +951,11 @@ type Sub {
   // The next message within `ms`, or none. Unavailable once the
   // subscription has ended, with why.
   fn next_within(self, ms: Int) -> Msg?! {
-    match self.messages.receive_within(ms) {
+    match self.messages.receive_within(ms).value() {
       some(m) -> return m
       none -> {}
     }
-    match self.ended.receive_within(0) {
+    match self.ended.receive_within(0).value() {
       some(why) -> {
         self.ended.send(why)
         return Unavailable("nats: the subscription has ended: {why}")
@@ -1012,7 +1012,7 @@ type Sub {
   fn pending(self) -> Pending {
     let reply: Channel[Pending] = channel()
     self.conn.box.send(Waiting(self.sid, reply))
-    reply.receive_within(5_000) ?? Pending(0, 0, 0)
+    reply.receive_within(5_000).value() ?? Pending(0, 0, 0)
   }
 }
 
@@ -1255,7 +1255,7 @@ private fn closed_error(why: String) -> Error {
 }
 
 private fn wait_bool(conn: Conn, box: Channel[Bool!]) -> Bool! {
-  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
   match got {
     some(r) -> r
     none -> return late(conn)
@@ -1263,7 +1263,7 @@ private fn wait_bool(conn: Conn, box: Channel[Bool!]) -> Bool! {
 }
 
 private fn wait_int(conn: Conn, box: Channel[Int!]) -> Int! {
-  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
   match got {
     some(r) -> r
     none -> return late(conn)
@@ -1271,7 +1271,7 @@ private fn wait_int(conn: Conn, box: Channel[Int!]) -> Int! {
 }
 
 private fn wait_string(conn: Conn, box: Channel[String!]) -> String! {
-  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms) } else { box.receive() }
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
   match got {
     some(r) -> r
     none -> return late(conn)
@@ -2014,7 +2014,7 @@ type Owner {
       if left <= 0 {
         return
       }
-      match self.box.receive_within(left) {
+      match self.box.receive_within(left).value() {
         some(cmd) -> self.handle(cmd)
         none -> {}
       }
@@ -2174,7 +2174,7 @@ private fn run(box: Channel[Cmd], cfg: Config, servers: List[Server], l: Linked,
     o.handle(cmd)
     // More already waiting: handle it before writing, to write in batches.
     while o.state != "closed" {
-      match box.receive_within(0) {
+      match box.receive_within(0).value() {
         some(next) -> o.handle(next)
         none -> break
       }
@@ -2407,7 +2407,7 @@ type Frames {
   fn outgoing(self, data: Bytes) -> Bytes {
     var out = "".to_bytes()
     while true {
-      match self.pongs.receive_within(0) {
+      match self.pongs.receive_within(0).value() {
         some(p) -> out = out + frame(10, p)
         none -> break
       }
@@ -5075,7 +5075,7 @@ type Pull {
 
   // The next message within `ms`, or none.
   fn next_within(self, ms: Int) -> Msg? {
-    self.messages.receive_within(ms)
+    self.messages.receive_within(ms).value()
   }
 
   // Stops asking for more.
@@ -5125,7 +5125,7 @@ type Ordered {
   }
 
   fn next_within(self, ms: Int) -> Msg? {
-    self.messages.receive_within(ms)
+    self.messages.receive_within(ms).value()
   }
 
   // Stops it and removes its consumer from the server.
@@ -5149,7 +5149,7 @@ type Push {
   }
 
   fn next_within(self, ms: Int) -> Msg? {
-    self.messages.receive_within(ms)
+    self.messages.receive_within(ms).value()
   }
 
   fn stop(self) {
@@ -5174,7 +5174,7 @@ private fn push_pump(sub: Sub, heartbeat_ms: Int, out: Channel[Msg], ended: Chan
         if heartbeat_ms > 0 and not quiet {
           quiet = true
           // Only the latest alert is kept.
-          let _old = alerts.receive_within(0)
+          let _old = alerts.receive_within(0).value()
           alerts.send("nats: no heartbeat from the consumer in {wait} ms")
         }
       }
@@ -5681,7 +5681,7 @@ type KvWatcher {
   }
 
   fn next_within(self, ms: Int) -> KvEntry? {
-    self.updates.receive_within(ms)
+    self.updates.receive_within(ms).value()
   }
 
   fn stop(self) {
@@ -5756,7 +5756,7 @@ private fn ordered_run(r: OrderedRun, each: fn(Msg, MsgMeta), done: fn(String)) 
     var expect = 1
     var restart = false
     while not restart {
-      match stop.receive_within(0) {
+      match stop.receive_within(0).value() {
         some(_) -> {
           p.stop()
           js.delete_consumer(stream, info.name) catch e {}
@@ -5782,7 +5782,7 @@ private fn ordered_run(r: OrderedRun, each: fn(Msg, MsgMeta), done: fn(String)) 
             said_ready = true
           }
         }
-        none -> match p.ended.receive_within(0) {
+        none -> match p.ended.receive_within(0).value() {
           some(_) -> restart = true
           none -> {}
         }
@@ -6225,7 +6225,7 @@ type ObjectWatcher {
   }
 
   fn ready_within(self, ms: Int) -> Bool {
-    self.kv.ready.receive_within(ms) ?? false
+    self.kv.ready.receive_within(ms).value() ?? false
   }
 
   fn stop(self) {
@@ -6432,13 +6432,13 @@ type Service {
   fn info(self) -> ServiceInfo {
     let reply: Channel[ServiceInfo] = channel(1)
     self.box.send(AskInfo(reply))
-    reply.receive_within(5_000) ?? ServiceInfo(self.name, self.id, "", "", {}, [])
+    reply.receive_within(5_000).value() ?? ServiceInfo(self.name, self.id, "", "", {}, [])
   }
 
   fn stats(self) -> ServiceStats {
     let reply: Channel[ServiceStats] = channel(1)
     self.box.send(AskStats(reply))
-    reply.receive_within(5_000) ?? ServiceStats(self.name, self.id, "", {}, "", [])
+    reply.receive_within(5_000).value() ?? ServiceStats(self.name, self.id, "", {}, "", [])
   }
 
   // Counters back to zero.
@@ -6456,7 +6456,7 @@ type Service {
   fn stopped(self) -> Bool {
     let reply: Channel[Bool] = channel(1)
     self.box.send(IsStopped(reply))
-    reply.receive_within(5_000) ?? true
+    reply.receive_within(5_000).value() ?? true
   }
 }
 
@@ -6600,7 +6600,7 @@ private fn serve_endpoint(subject: String, sub: Sub, handler: fn(Request), box: 
     handler(Request(m, errors))
     var last = ""
     while true {
-      match errors.receive_within(0) {
+      match errors.receive_within(0).value() {
         some(err) -> last = err
         none -> break
       }

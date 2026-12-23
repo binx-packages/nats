@@ -244,7 +244,7 @@ fn test_a_watch_sees_values_then_changes() -> ! {
   assert_eq(first.key, "ca.montreal")
   let second = must(w.next_within(5_000), "no second value")?
   assert_eq(second.key, "ca.quebec")
-  assert_eq(w.ready.receive_within(5_000) ?? false, true)
+  assert_eq(w.ready.receive_within(5_000).value() ?? false, true)
   let _c = kv.put("ca.laval", "3")?
   let _u = kv.put("us.boston", "not watched")?
   kv.delete("ca.montreal")?
@@ -273,7 +273,7 @@ fn test_watch_options() -> ! {
   let w = kv.watch_with(">", o)?
   var seen: List[String] = []
   while true {
-    match w.ready.receive_within(50) {
+    match w.ready.receive_within(50).value() {
       some(_) -> break
       none -> {}
     }
@@ -294,7 +294,7 @@ fn test_watch_options() -> ! {
   var u = nats.watch_options()
   u.updates_only = true
   let w2 = kv.watch_with(">", u)?
-  assert_eq(w2.ready.receive_within(5_000) ?? false, true)
+  assert_eq(w2.ready.receive_within(5_000).value() ?? false, true)
   let _n = kv.put("k", "3")?
   assert_eq(must(w2.next_within(5_000), "no update")?.text(), "3")
   w2.stop()

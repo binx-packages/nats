@@ -30,7 +30,7 @@ type Wire {
 
   // The next line, without its \r\n; "" once the client closed.
   fn line(self) -> String {
-    self.lines.receive_within(5_000) ?? ""
+    self.lines.receive_within(5_000).value() ?? ""
   }
 
   // Lines until one starts with `prefix` (that one included).
@@ -148,7 +148,7 @@ fn refusal(url: String) -> String {
 // The text of the next event of a kind.
 fn next_event(events: Channel[nats.Event], want: String) -> String {
   while true {
-    match events.receive_within(5_000) {
+    match events.receive_within(5_000).value() {
       some(e) -> {
         let got = match e {
           Disconnected(why) -> "disconnected: {why}"
@@ -253,14 +253,14 @@ fn test_what_connect_says() -> ! {
   let seen: Channel[String] = channel()
   spawn connect_line(l, seen)
   let nc = nats.connect("nats://ana:s3cret@127.0.0.1:25805?name=orders&no_echo=true&reconnect=false")?
-  let line = seen.receive_within(5_000) ?? ""
+  let line = seen.receive_within(5_000).value() ?? ""
   assert_eq(line, "CONNECT \{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"lang\":\"binx\",\"version\":\"0.1.0\",\"protocol\":1,\"echo\":false,\"headers\":true,\"no_responders\":true,\"name\":\"orders\",\"user\":\"ana\",\"pass\":\"s3cret\"}")
   nc.close()
 
   let l2 = listen(25806)
   spawn connect_line(l2, seen)
   let t = nats.connect("nats://my-token@127.0.0.1:25806?reconnect=false")?
-  assert_eq((seen.receive_within(5_000) ?? "").ends_with("\"auth_token\":\"my-token\"}"), true)
+  assert_eq((seen.receive_within(5_000).value() ?? "").ends_with("\"auth_token\":\"my-token\"}"), true)
   t.close()
 }
 
@@ -304,7 +304,7 @@ fn test_a_ping_from_the_server_is_answered() -> ! {
   let seen: Channel[String] = channel()
   spawn pings_then_waits(l, seen)
   let nc = client(25811, "")
-  assert_eq(seen.receive_within(5_000) ?? "", "PONG")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "PONG")
   nc.close()
 }
 
@@ -597,7 +597,7 @@ fn test_subscriptions_and_held_messages_come_back() -> ! {
   nc.publish("orders.montreal", "kept")?
   nc.flush()?
   nc.close()
-  let s = seen.receive_within(5_000) ?? Seen(["nothing recorded"], [])
+  let s = seen.receive_within(5_000).value() ?? Seen(["nothing recorded"], [])
   assert_eq(has(s.lines, "SUB orders.> 1"), true)
   assert_eq(has(s.lines, "SUB jobs workers 2"), true)
   assert_eq(has(s.lines, "UNSUB 2 5"), true)
@@ -662,9 +662,9 @@ fn test_while_away_messages_wait_and_flushes_wait() -> ! {
   let _late = nc.subscribe("b")?
 
   assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:25831")
-  assert_eq(flushed.receive_within(5_000) ?? "", "flushed")
+  assert_eq(flushed.receive_within(5_000).value() ?? "", "flushed")
   nc.close()
-  let s = seen.receive_within(5_000) ?? Seen(["nothing recorded"], [])
+  let s = seen.receive_within(5_000).value() ?? Seen(["nothing recorded"], [])
   assert_eq(s.data.join(","), "while away")
   assert_eq(has(s.lines, "SUB a 1"), true)
   assert_eq(has(s.lines, "SUB b 2"), true)
@@ -786,7 +786,7 @@ fn test_a_subscription_whose_reader_stopped() -> ! {
   // ends at the server too.
   sub.messages.close()
   go.send(true)
-  let lines = seen.receive_within(5_000) ?? []
+  let lines = seen.receive_within(5_000).value() ?? []
   assert_eq(has(lines, "UNSUB 1"), true)
   nc.close()
 }
@@ -825,14 +825,14 @@ fn test_a_tracer_sees_each_operation() -> ! {
     spans.send("end {token} {attrs.join(" ")}")
   })
   nc.publish("orders.new", "x")?
-  assert_eq(spans.receive_within(5_000) ?? "", "start messaging.system nats messaging.operation.name publish messaging.destination.name orders.new")
-  assert_eq(spans.receive_within(5_000) ?? "", "end t1 ")
+  assert_eq(spans.receive_within(5_000).value() ?? "", "start messaging.system nats messaging.operation.name publish messaging.destination.name orders.new")
+  assert_eq(spans.receive_within(5_000).value() ?? "", "end t1 ")
   match nc.request("nobody", "x", 300) {
     ok(_) -> panic("answered?")
     err(_) -> {}
   }
-  assert_eq((spans.receive_within(5_000) ?? "").starts_with("start messaging.system nats messaging.operation.name request"), true)
-  assert_eq(spans.receive_within(5_000) ?? "", "end t1 error.type nats error.message timeout")
+  assert_eq((spans.receive_within(5_000).value() ?? "").starts_with("start messaging.system nats messaging.operation.name request"), true)
+  assert_eq(spans.receive_within(5_000).value() ?? "", "end t1 error.type nats error.message timeout")
   nc.close()
   // A failure is reported too.
   match nc.publish("x", "y") {
@@ -840,13 +840,13 @@ fn test_a_tracer_sees_each_operation() -> ! {
     err(_) -> {}
   }
   let _ = spans.receive_within(5_000)
-  assert_eq((spans.receive_within(5_000) ?? "").starts_with("end t1 error.type nats error.message nats: the connection is closed"), true)
+  assert_eq((spans.receive_within(5_000).value() ?? "").starts_with("end t1 error.type nats error.message nats: the connection is closed"), true)
   match nc.request("x", "y", 300) {
     ok(_) -> panic("asked on a closed connection")
     err(_) -> {}
   }
   let _ = spans.receive_within(5_000)
-  assert_eq((spans.receive_within(5_000) ?? "").starts_with("end t1 error.type nats error.message nats: the connection is closed"), true)
+  assert_eq((spans.receive_within(5_000).value() ?? "").starts_with("end t1 error.type nats error.message nats: the connection is closed"), true)
 }
 
 fn answers_and_waits(l: net.Listener) {
@@ -965,10 +965,10 @@ fn test_a_subscription_drained_while_the_connection_drains() -> ! {
   let sub = nc.subscribe("a")?
   let done: Channel[String] = channel()
   spawn drain_sub(sub, done)
-  assert_eq(seen.receive_within(5_000) ?? "", "waiting")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "waiting")
   // Its PING waits for a partner: the connection's drain sends it.
   nc.drain()?
-  assert_eq(done.receive_within(5_000) ?? "", "drained")
+  assert_eq(done.receive_within(5_000).value() ?? "", "drained")
   assert_eq(nc.status(), "closed")
 }
 
@@ -1002,8 +1002,8 @@ fn test_draining_twice() -> ! {
   time.sleep(50)
   assert_eq(nc.status(), "draining")
   spawn drain_conn(nc, done)
-  assert_eq(done.receive_within(5_000) ?? "", "drained")
-  assert_eq(done.receive_within(5_000) ?? "", "drained")
+  assert_eq(done.receive_within(5_000).value() ?? "", "drained")
+  assert_eq(done.receive_within(5_000).value() ?? "", "drained")
   assert_eq(nc.status(), "closed")
 }
 
@@ -1034,7 +1034,7 @@ fn test_a_subscription_that_ends_before_the_drain_answer() -> ! {
   spawn drain_conn(nc, done)
   time.sleep(50)
   go.send(true)
-  assert_eq(done.receive_within(5_000) ?? "", "drained")
+  assert_eq(done.receive_within(5_000).value() ?? "", "drained")
   assert_eq(nc.status(), "closed")
 }
 
@@ -1058,7 +1058,7 @@ fn test_a_request_waiting_when_the_connection_ends() -> ! {
   let nc = client(25845, "reconnect=false")
   let done: Channel[String] = channel()
   spawn ask_it(nc, done)
-  assert_eq(done.receive_within(5_000) ?? "", "nats: the connection is closed: the server closed the connection")
+  assert_eq(done.receive_within(5_000).value() ?? "", "nats: the connection is closed: the server closed the connection")
 }
 
 // After the client's CONNECT, PINGs as fast as it can: never a PONG.
@@ -1097,7 +1097,7 @@ fn test_a_pong_nobody_asked_for() -> ! {
   let ready: Channel[String] = channel()
   spawn unasked_pong(l, ready)
   let nc = client(25848, "")
-  assert_eq(ready.receive_within(5_000) ?? "", "read")
+  assert_eq(ready.receive_within(5_000).value() ?? "", "read")
   // Ignored: the next flush still waits for its own PONG.
   nc.flush()?
   assert_eq(nc.status(), "connected")
@@ -1138,7 +1138,7 @@ fn test_two_flushes_waiting_at_once() -> ! {
   // the first, the second to the other.
   spawn flush_and_say(nc, done)
   spawn flush_and_say(nc, done)
-  assert_eq(done.receive_within(5_000) ?? "", "flushed")
-  assert_eq(done.receive_within(5_000) ?? "", "flushed")
+  assert_eq(done.receive_within(5_000).value() ?? "", "flushed")
+  assert_eq(done.receive_within(5_000).value() ?? "", "flushed")
   nc.close()
 }

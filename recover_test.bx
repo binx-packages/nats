@@ -21,7 +21,7 @@ fn kick(port: Int, conn: nats.Conn) -> ! {
 // "lame duck"), with what it says.
 fn next_event(events: Channel[nats.Event], want: String) -> String {
   while true {
-    match events.receive_within(10_000) {
+    match events.receive_within(10_000).value() {
       some(e) -> {
         let got = match e {
           Disconnected(why) -> "disconnected: {why}"

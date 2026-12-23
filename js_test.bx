@@ -440,7 +440,7 @@ fn test_consuming_ends_when_the_consumer_goes() -> ! {
   time.sleep(200)
   j.delete_consumer("JS_GONE", "reader")?
   assert_eq((p.next_within(5_000) ?? nats.msg("", "none")).text(), "none")
-  assert_eq((p.ended.receive_within(1_000) ?? "").contains("deleted"), true)
+  assert_eq((p.ended.receive_within(1_000).value() ?? "").contains("deleted"), true)
   p.stop()
   j.delete_stream("JS_GONE")?
 }

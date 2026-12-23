@@ -161,7 +161,7 @@ fn test_frames_cut_pinged_masked_and_closed() -> ! {
   // Once the ping came, the next write answers it.
   time.sleep(300)
   nc.flush()?
-  let frames = seen.receive_within(5_000) ?? []
+  let frames = seen.receive_within(5_000).value() ?? []
   var pong = false
   for f in frames {
     if f == "10:are you there" {

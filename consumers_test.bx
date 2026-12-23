@@ -30,12 +30,12 @@ fn test_an_ordered_consumer_reads_everything_in_order() -> ! {
   }
   let all = j.ordered_consumer("ORD_CITIES", nats.ordered())?
   assert_eq(texts(all, 4), "montreal,quebec,laval,gatineau")
-  assert_eq(all.ready.receive_within(2_000) ?? false, true)
+  assert_eq(all.ready.receive_within(2_000).value() ?? false, true)
   // New messages keep coming.
   let _b = j.publish("ord.sherbrooke", "sherbrooke")?
   assert_eq(texts(all, 1), "sherbrooke")
   all.stop()
-  assert_eq(all.ended.receive_within(2_000) ?? "", "stopped")
+  assert_eq(all.ended.receive_within(2_000).value() ?? "", "stopped")
   assert_eq((all.next() ?? nats.msg("", "ended")).text(), "ended")
 
   // Filtered, from a sequence, headers only.
@@ -61,9 +61,9 @@ fn test_an_ordered_consumer_ends_with_its_stream() -> ! {
   let j = js()
   fresh(j, "ORD_GONE", ["ordgone.>"])?
   let o = j.ordered_consumer("ORD_GONE", nats.ordered())?
-  assert_eq(o.ready.receive_within(2_000) ?? false, true)
+  assert_eq(o.ready.receive_within(2_000).value() ?? false, true)
   j.delete_stream("ORD_GONE")?
-  assert_eq(o.ended.receive_within(10_000) ?? "", "nats: the stream ORD_GONE is gone")
+  assert_eq(o.ended.receive_within(10_000).value() ?? "", "nats: the stream ORD_GONE is gone")
   match j.ordered_consumer("NO_SUCH_STREAM", nats.ordered()) {
     ok(_) -> return Failed("an ordered consumer on no stream")
     err(e) -> assert_eq(e.message.contains("stream not found"), true)
@@ -101,12 +101,12 @@ fn test_a_push_consumer_with_flow_control_and_heartbeats() -> ! {
   }
   // Heartbeats come while nothing else does: no alert.
   time.sleep(1_000)
-  assert_eq((p.alerts.receive_within(0) ?? "none"), "none")
+  assert_eq((p.alerts.receive_within(0).value() ?? "none"), "none")
   // The consumer goes: its heartbeats stop.
   j.delete_consumer("PUSH_ORDERS", "shipping")?
-  assert_eq((p.alerts.receive_within(3_000) ?? "").starts_with("nats: no heartbeat from the consumer in 600 ms"), true)
+  assert_eq((p.alerts.receive_within(3_000).value() ?? "").starts_with("nats: no heartbeat from the consumer in 600 ms"), true)
   p.stop()
-  assert_eq((p.ended.receive_within(2_000) ?? "") != "", true)
+  assert_eq((p.ended.receive_within(2_000).value() ?? "") != "", true)
   assert_eq((p.next() ?? nats.msg("", "ended")).text(), "ended")
   j.delete_stream("PUSH_ORDERS")?
 }
