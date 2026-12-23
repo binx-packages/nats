@@ -1391,7 +1391,7 @@ type Owner {
         }
       }
       Lost(why, gen) -> {
-        if gen == self.gen {
+        if gen == self.gen and self.state != "closed" and self.state != "reconnecting" {
           self.lost(why)
         }
       }
@@ -1914,9 +1914,6 @@ type Owner {
 
   // The connection was lost: reconnect (if allowed), or end.
   var fn lost(self, why: String) {
-    if self.state == "closed" or self.state == "reconnecting" {
-      return
-    }
     // A server that said why it closed: that's the reason.
     let reason = if self.why != "" { self.why } else { why }
     if not self.cfg.reconnect or self.state == "draining" {
