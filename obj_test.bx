@@ -74,6 +74,18 @@ fn test_objects_are_stored_read_and_replaced() -> ! {
   j.delete_object_store("obj_files")?
 }
 
+// Stored out of order, an object can't be read any more.
+fn test_the_chunks_stay_in_order() -> ! {
+  let j = js()
+  let s = store(j, "obj_order")
+  var meta = nats.object("montreal.mp4")
+  meta.chunk_size = 1_000
+  let film = crypto.random_bytes(500_000)
+  assert_eq(s.put(meta, film)?.chunks, 500)
+  assert(s.get("montreal.mp4")? == film)
+  j.delete_object_store("obj_order")?
+}
+
 fn test_deleting_and_listing() -> ! {
   let j = js()
   let s = store(j, "obj_list")

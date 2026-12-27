@@ -139,15 +139,17 @@ fn test_publishing_without_waiting() -> ! {
   let j = js()
   let _s = j.add_stream(fresh(j, "JS_ASYNC", ["js.async.>"]))?
   var futures: List[nats.PubAckFuture] = []
-  for i in 0..50 {
+  for i in 0..500 {
     futures.push(j.publish_async(nats.msg("js.async.n", "{i}")))
   }
-  var seqs: List[Int] = []
+  // Stored in the order of the calls.
+  var last = 0
   for f in futures {
-    seqs.push(f.wait()?.seq)
+    let seq = f.wait()?.seq
+    assert_eq(seq, last + 1)
+    last = seq
   }
-  assert_eq(seqs.len(), 50)
-  assert_eq(j.stream_info("JS_ASYNC")?.state.messages, 50)
+  assert_eq(j.stream_info("JS_ASYNC")?.state.messages, 500)
   j.delete_stream("JS_ASYNC")?
 }
 

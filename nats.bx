@@ -767,35 +767,7 @@ type Conn {
   }
 
   fn request_msg(self, m: Msg, ms: Int) -> Msg! {
-    check_subject(m.subject, false)?
-    if ms <= 0 {
-      return Invalid("nats: a request waits at least 1 ms, got {ms}")
-    }
-    let token = trace_start(self, "request", m.subject)
-    let reply: Channel[Msg!] = channel()
-    let sent: Channel[String!] = channel()
-    self.box.send(Ask(m, reply, sent))
-    let id = wait_string(self, sent) catch e {
-      trace_end(self, token, e.message)
-      return e
-    }
-    match reply.receive_within(ms).value() {
-      some(answer) -> {
-        let a = answer catch e {
-          trace_end(self, token, e.message)
-          return e
-        }
-        var out = a
-        out.conn = self
-        trace_end(self, token, "")
-        out
-      }
-      none -> {
-        self.box.send(Forget(id))
-        trace_end(self, token, "timeout")
-        return as_error("Unavailable", "nats: no answer to the request on {m.subject} in {ms} ms", {"timeout": "yes"})
-      }
-    }
+    answered(self, asked_of(self, m, ms), m, ms)
   }
 
   // A subject no one else uses, for answers: "_INBOX." and 22 random characters.
@@ -3084,6 +3056,52 @@ type Tracer {
   end: fn(String, List[String])
 }
 
+// A request on its way.
+private type Asked {
+  token: String
+  reply: Channel[Msg!]
+  sent: Channel[String!]
+}
+
+// The first half of a request: it's on its way, after everything this
+// process sent before. `answered` waits for the rest.
+private fn asked_of(c: Conn, m: Msg, ms: Int) -> Asked! {
+  check_subject(m.subject, false)?
+  if ms <= 0 {
+    return Invalid("nats: a request waits at least 1 ms, got {ms}")
+  }
+  let token = trace_start(c, "request", m.subject)
+  let reply: Channel[Msg!] = channel()
+  let sent: Channel[String!] = channel()
+  c.box.send(Ask(m, reply, sent))
+  Asked(token, reply, sent)
+}
+
+private fn answered(c: Conn, asked: Asked, m: Msg, ms: Int) -> Msg! {
+  let token = asked.token
+  let id = wait_string(c, asked.sent) catch e {
+    trace_end(c, token, e.message)
+    return e
+  }
+  match asked.reply.receive_within(ms).value() {
+    some(answer) -> {
+      let a = answer catch e {
+        trace_end(c, token, e.message)
+        return e
+      }
+      var out = a
+      out.conn = c
+      trace_end(c, token, "")
+      out
+    }
+    none -> {
+      c.box.send(Forget(id))
+      trace_end(c, token, "timeout")
+      return as_error("Unavailable", "nats: no answer to the request on {m.subject} in {ms} ms", {"timeout": "yes"})
+    }
+  }
+}
+
 private fn trace_start(c: Conn, op: String, subject: String) -> String {
   match c.tracer {
     none -> ""
@@ -3336,30 +3354,14 @@ type JetStream {
   // With headers: an id against duplicates, the sequence expected before
   // it, a time to live (see Msg.with_msg_id and the others).
   fn publish_msg(self, m: Msg) -> PubAck! {
-    // A stream electing its leader has no one answering for a moment.
-    var tries = 0
-    while true {
-      tries += 1
-      let answer = self.conn.request_msg(m, self.timeout_ms) catch e {
-        if (e.fields["no_responders"] ?? "") == "yes" and tries < 3 {
-          time.sleep(250)
-          continue
-        }
-        if (e.fields["no_responders"] ?? "") == "yes" {
-          return as_error("Unavailable", "nats: no stream stores {visible_subject(m.subject)}", {"no_responders": "yes"})
-        }
-        return e
-      }
-      return pub_ack_of(answer.text())
-    }
+    acknowledged(self, m, asked_of(self.conn, m, self.timeout_ms), 2)
   }
 
   // Publishes without waiting: the acknowledgement comes later, from
-  // `wait()`. For many messages at once.
+  // `wait()`. For many messages at once: the stream stores them in the order
+  // of the calls.
   fn publish_async(self, m: Msg) -> PubAckFuture {
-    let out: Channel[PubAck!] = channel(1)
-    spawn publish_in_background(self, m, out)
-    PubAckFuture(m.subject, out)
+    publish_later(self, m, 2)
   }
 
   // ---------------------------------------------- consumers
@@ -3759,8 +3761,40 @@ type PubAckFuture {
   }
 }
 
-private fn publish_in_background(js: JetStream, m: Msg, out: Channel[PubAck!]) {
-  out.send(js.publish_msg(m))
+// The acknowledgement of `m`, sent as `first`; sent again up to `again`
+// times while no one answers.
+private fn acknowledged(js: JetStream, m: Msg, first: Asked!, again: Int) -> PubAck! {
+  // A stream electing its leader has no one answering for a moment.
+  var left = again
+  var asked = first?
+  while true {
+    let answer = answered(js.conn, asked, m, js.timeout_ms) catch e {
+      if (e.fields["no_responders"] ?? "") != "yes" {
+        return e
+      }
+      if left > 0 {
+        left -= 1
+        time.sleep(250)
+        asked = asked_of(js.conn, m, js.timeout_ms)
+        continue
+      }
+      return as_error("Unavailable", "nats: no stream stores {visible_subject(m.subject)}", {"no_responders": "yes"})
+    }
+    return pub_ack_of(answer.text())
+  }
+}
+
+// Sent here, so that the next call's message comes after this one: only the
+// wait is another process's.
+private fn publish_later(js: JetStream, m: Msg, again: Int) -> PubAckFuture {
+  let out: Channel[PubAck!] = channel(1)
+  let asked: Asked! = asked_of(js.conn, m, js.timeout_ms)
+  spawn await_ack(js, m, asked, again, out)
+  PubAckFuture(m.subject, out)
+}
+
+private fn await_ack(js: JetStream, m: Msg, asked: Asked!, again: Int, out: Channel[PubAck!]) {
+  out.send(acknowledged(js, m, asked, again))
 }
 
 private fn pub_ack_of(text: String) -> PubAck! {
@@ -6011,12 +6045,13 @@ type ObjectStore {
     let size = if meta.chunk_size == 0 { 128 * 1024 } else { meta.chunk_size }
     let nuid = nuid()
     let subject = self.chunk_subject(nuid)
-    // The chunks, sent all at once, then their acknowledgements.
+    // The chunks, sent all at once, then their acknowledgements. None is sent
+    // a second time by itself: it would be stored after the ones behind it.
     var waiting: List[PubAckFuture] = []
     var at = 0
     while at < data.len() {
       let end = if at + size > data.len() { data.len() } else { at + size }
-      waiting.push(self.js.publish_async(msg_bytes(subject, data.slice(at, end))))
+      waiting.push(publish_later(self.js, msg_bytes(subject, data.slice(at, end)), 0))
       at = end
     }
     for w in waiting {

@@ -193,7 +193,7 @@ let ack = js.publish_msg(nats.msg("orders.new", order_json)
 print("stored as #{ack.seq} in {ack.stream}")
 ```
 
-Expectations (`expect_stream`, `expect_last_seq`, `expect_last_subject_seq`, `expect_last_subject_seq_on`, `expect_last_msg_id`) make a publish fail with `Conflict` instead of storing something out of date. `with_ttl_ms(ms)` and `with_ttl_never()` give one message its own time to live (2.11+), `with_rollup("sub")` replaces what the subject had. `js.publish_async(m)` sends without waiting and gives a future: `.wait()` gets the acknowledgement.
+Expectations (`expect_stream`, `expect_last_seq`, `expect_last_subject_seq`, `expect_last_subject_seq_on`, `expect_last_msg_id`) make a publish fail with `Conflict` instead of storing something out of date. `with_ttl_ms(ms)` and `with_ttl_never()` give one message its own time to live (2.11+), `with_rollup("sub")` replaces what the subject had. `js.publish_async(m)` sends without waiting and gives a future: `.wait()` gets the acknowledgement. The stream stores them in the order of the calls (one sent again, because no one answered while the stream chose its leader, comes later).
 
 ## JetStream: consumers
 
