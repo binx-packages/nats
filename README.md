@@ -81,7 +81,7 @@ An address is one server or several, separated by commas, then settings after `?
 | `no_echo` | `true`: don't receive what this connection publishes | `false` |
 | `verbose`, `pedantic` | The server acknowledges and checks every message strictly | `false` |
 | `ping_interval` | ms between pings that check the connection | 120000 |
-| `max_pings_out` | Pings without an answer before the connection is taken as lost | 2 |
+| `max_pings_out` | Pings without an answer before the connection is taken as lost. A server that stops reading for as long (`ping_interval` × `max_pings_out`) is lost too | 2 |
 | `connect_timeout` | ms to connect to one server | 2000 |
 | `timeout` | ms `flush`, requests and the API wait for the server | 10000 |
 | `reconnect` | `false`: don't reconnect when the connection is lost | `true` |

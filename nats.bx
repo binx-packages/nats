@@ -1458,8 +1458,9 @@ type Owner {
     self.out = []
     self.out_size = 0
     // A write that fails means the connection broke: the reader finds
-    // out too, and says so.
-    let _ = self.link.send(data)
+    // out too, and says so. A server that takes nothing for as long as the
+    // pings may go unanswered is as lost.
+    let _ = self.link.send(data, self.cfg.ping_interval * self.cfg.max_pings_out)
   }
 
   // ------------------------------------------------ what the program asks
@@ -2316,11 +2317,18 @@ enum Link {
   // WebSocket, over either: NATS's bytes travel in frames.
   Web(raw: Raw, frames: Frames)
 
-  fn send(self, data: Bytes) -> Bool {
-    match self {
-      Plain(c) -> c.write_bytes(data)
-      Secure(c) -> c.write_bytes(data)
-      Web(raw, f) -> raw.send(f.outgoing(data))
+  // When the server didn't take all of `data` within `ms`, the connection
+  // is closed (half a message can't be followed by another), and the reader
+  // says it's lost.
+  fn send(self, data: Bytes, ms: Int) -> Bool {
+    let sent = match self {
+      Plain(c) -> c.write_bytes_within(data, ms)
+      Secure(c) -> c.write_bytes_within(data, ms)
+      Web(raw, f) -> raw.send(f.outgoing(data), ms)
+    }
+    sent catch late {
+      self.shut()
+      false
     }
   }
 
@@ -2358,10 +2366,10 @@ enum Raw {
   RawPlain(c: net.Conn)
   RawSecure(c: tls.Conn)
 
-  fn send(self, data: Bytes) -> Bool {
+  fn send(self, data: Bytes, ms: Int) -> Bool! {
     match self {
-      RawPlain(c) -> c.write_bytes(data)
-      RawSecure(c) -> c.write_bytes(data)
+      RawPlain(c) -> c.write_bytes_within(data, ms)
+      RawSecure(c) -> c.write_bytes_within(data, ms)
     }
   }
 
@@ -2539,13 +2547,19 @@ private fn masked_with(key: Bytes, data: Bytes) -> Bytes {
   Bytes.from_list(out) ?? "".to_bytes()
 }
 
+// How many ms are left until `deadline`: at least one, so a last try is made.
+private fn ms_until(deadline: Int) -> Int {
+  let left = deadline - time.now_ms()
+  if left > 1 { left } else { 1 }
+}
+
 // The HTTP request that turns the connection into a WebSocket, and its answer.
 private fn web_link(raw: Raw, s: Server, deadline: Int) -> Link! {
   let key = base64.encode(crypto.random_bytes(16))
   let host = if s.host.contains(":") { "[{s.host}]" } else { s.host }
   let ask = "GET {s.path} HTTP/1.1\r\nHost: {host}:{s.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
   // A server that went shows when reading its answer.
-  let _ = raw.send(ask.to_bytes())
+  let _ = raw.send(ask.to_bytes(), ms_until(deadline)) ?? false
   var buf = "".to_bytes()
   while true {
     let end = buf.find("\r\n\r\n".to_bytes()) ?? -1
@@ -2716,7 +2730,7 @@ private fn hello(cfg: Config, first: Link, tcp: net.Conn, s: Server, deadline: I
     return Invalid("nats: a client certificate needs TLS: use tls://")
   }
 
-  let _ = link.send(("CONNECT " + connect_json(cfg, info)? + "\r\nPING\r\n").to_bytes())
+  let _ = link.send(("CONNECT " + connect_json(cfg, info)? + "\r\nPING\r\n").to_bytes(), ms_until(deadline))
   while true {
     let r = next_item(link, buf, at, deadline)?
     buf = r.buf

@@ -322,6 +322,31 @@ fn test_a_server_that_stops_answering_pings() -> ! {
   assert_eq(closed_why(nc, events), "stale connection: 2 pings without an answer")
 }
 
+// Logs the client in, then keeps the connection and never reads again.
+fn deaf(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let _ = c.write(info("").replace("1048576", "64000000"))
+  var said = ""
+  while not said.contains("PING") {
+    said = said + (c.read() ?? panic("the client left"))
+  }
+  let _ = c.write("PONG\r\n")
+  time.sleep(60_000)
+  c.close()
+}
+
+fn test_a_server_that_stops_reading() -> ! {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn deaf(l)
+  let nc = client(l.port, "ping_interval=100&max_pings_out=2&reconnect=false")
+  let events = nc.events()
+  let started = time.now_ms()
+  // More than the system keeps on its way: the write waits for the server.
+  nc.publish("photos", "x".repeat(20_000_000)) catch gone {}
+  assert(not closed_why(nc, events).starts_with("no closed"), "the connection was never given up")
+  assert(time.now_ms() - started < 5_000)
+}
+
 fn sends_then_closes(l: net.Listener, text: String) {
   let w = greet(l, "")
   w.send(text)
