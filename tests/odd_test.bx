@@ -739,6 +739,23 @@ fn test_reconnecting_without_a_buffer() -> ! {
   nc.close()
 }
 
+// The program closes while the connection waits for its next try: it ends
+// there, and doesn't try again.
+fn test_closing_while_waiting_to_reconnect() -> ! {
+  let l = listen(25991)
+  spawn drops_once(l)
+  let nc = client(25991, "max_reconnects=-1&reconnect_wait=60000&connect_timeout=100")
+  let events = nc.events()
+  nc.flush() catch _ {}
+  assert_eq(next_event(events, "disconnected"), "the server closed the connection")
+  // The next try is a minute away: this one is answered while it waits.
+  time.sleep(50)
+  let before = time.now_ms()
+  nc.close()
+  assert_eq(next_event(events, "closed"), "closed")
+  assert_eq(time.now_ms() - before < 5_000, true)
+}
+
 fn drains_while_away(l: net.Listener) {
   let w = greet(l, "")
   let _ = w.until("UNSUB")
