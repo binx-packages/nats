@@ -76,7 +76,7 @@ fn test_a_path_and_logging_in_over_websocket() -> ! {
 // ================================================================ secure WebSocket
 
 fn test_wss_checks_the_certificate() -> ! {
-  let nc = nats.connect("wss://localhost:54243?cacertfile=testdata/ca.pem")?
+  let nc = nats.connect("wss://localhost:54243?cacertfile=tests/data/ca.pem")?
   let sub = nc.subscribe("web.secure")?
   nc.publish("web.secure", "over TLS")?
   assert_eq((sub.next_within(2_000)? ?? nats.msg("", "")).text(), "over TLS")

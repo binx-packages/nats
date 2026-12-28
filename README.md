@@ -125,7 +125,7 @@ let fresh = nats.new_nkey("account")?         // user, account, operator, server
 print(fresh.seed_text())                      // SA...
 ```
 
-`testdata/keys/main.bx` shows how to make operator, account and user JWTs with them.
+`tests/data/keys/main.bx` shows how to make operator, account and user JWTs with them.
 
 `nc.status()` says `connected`, `reconnecting`, `draining` or `closed`; `nc.connected_url()`, `nc.servers()`, `nc.info()`, `nc.stats()`, `nc.rtt()` and `nc.max_payload()` tell the rest. `nc.drain()` lets every subscription finish what it received, then closes; `nc.close()` closes at once. Passwords and tokens never appear in a failure's message.
 
@@ -329,7 +329,7 @@ NATS_VERSION=2.10 ./test.sh   # or 2.11
 ./test.sh --all               # all three, one after the other
 ```
 
-`test.sh` starts NATS in Docker (with JetStream, TLS, client certificates, WebSocket, a token server and a two-server cluster), runs every test with coverage, then runs [examples/orders.bx](examples/orders.bx). Less than 100% of the package's lines run is a failure. What a healthy server never does (protocol garbage, odd JetStream answers, frames cut anywhere, a handshake gone wrong) is played by pretend servers (`odd_test.bx`, `js_odd_test.bx`, `web_odd_test.bx`). The certificates in `testdata/` are for these tests only: the key of their certificate authority was thrown away.
+`test.sh` starts NATS in Docker (with JetStream, TLS, client certificates, WebSocket, a token server and a two-server cluster), runs every test with coverage, then runs [examples/orders.bx](examples/orders.bx). Less than 100% of the package's lines run is a failure. What a healthy server never does (protocol garbage, odd JetStream answers, frames cut anywhere, a handshake gone wrong) is played by pretend servers (`tests/odd_test.bx`, `tests/js_odd_test.bx`, `tests/web_odd_test.bx`). The certificates in `tests/data/` are for these tests only: the key of their certificate authority was thrown away.
 
 ## License
 

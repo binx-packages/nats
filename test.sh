@@ -5,16 +5,16 @@
 # NATS 2.12 by default; 2.10 or 2.11 with NATS_VERSION=2.11 ./test.sh, and
 # all three, one after the other, with ./test.sh --all.
 #
-# The servers (testdata/*.conf), all on 127.0.0.1:
+# The servers (tests/data/*.conf), all on 127.0.0.1:
 #   54222  the main server, with JetStream: users binx (binx-secret, also anyone who
 #          doesn't log in) and ana (limited to allowed.>), and sys, the
 #          system account; monitoring on 58222; WebSocket (ws://) on 54280
 #   54225  takes the token montreal-token
-#   54226  TLS, either first or after INFO (testdata's certificates);
+#   54226  TLS, either first or after INFO (tests/data's certificates);
 #          WebSocket over TLS (wss://) on 54243
-#   54227  TLS with client certificates (testdata/client.pem)
-#   54228  the user of testdata/user.nk logs in by NKey
-#   54229  operator mode (JWT): testdata/user.creds logs in
+#   54227  TLS with client certificates (tests/data/client.pem)
+#   54228  the user of tests/data/user.nk logs in by NKey
+#   54229  operator mode (JWT): tests/data/user.creds logs in
 #   54231, 54232  a two-server cluster
 set -eu
 cd "$(dirname "$0")"
@@ -46,7 +46,7 @@ start() {
   name=$1 conf=$2
   shift 2
   docker run -d --name "$name" --network "$net" "$@" \
-    -v "$PWD/testdata:/testdata:ro" "$image" -c "/testdata/$conf" >/dev/null
+    -v "$PWD/tests/data:/testdata:ro" "$image" -c "/testdata/$conf" >/dev/null
 }
 start binx-nats-main main.conf -p 127.0.0.1:54222:4222 -p 127.0.0.1:58222:8222 -p 127.0.0.1:54280:8080
 start binx-nats-token token.conf -p 127.0.0.1:54225:4222

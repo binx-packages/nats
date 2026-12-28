@@ -1,7 +1,7 @@
 /*
   NKeys and JWT login (creds files). Run with ./test.sh: real servers in
   Docker, one where a user logs in by NKey (54228) and one in operator
-  mode (54229), made by testdata/keys/main.bx.
+  mode (54229), made by tests/data/keys/main.bx.
 */
 
 import crypto
@@ -53,20 +53,20 @@ fn scratch(name: String, text: String) -> String {
 // ================================================================ logging in
 
 fn test_an_nkey_seed_file() {
-  assert_eq(round_trip(NKEY, "nkey_seed_file=testdata/user.nk") ?? "failed", "order 42")
+  assert_eq(round_trip(NKEY, "nkey_seed_file=tests/data/user.nk") ?? "failed", "order 42")
 }
 
 fn test_a_creds_file() {
-  assert_eq(round_trip(JWT, "creds=testdata/user.creds") ?? "failed", "order 42")
+  assert_eq(round_trip(JWT, "creds=tests/data/user.creds") ?? "failed", "order 42")
 }
 
 fn test_a_jwt_file_and_its_seed() {
-  assert_eq(round_trip(JWT, "user_jwt_file=testdata/user.jwt&nkey_seed_file=testdata/jwt_user.nk") ?? "failed", "order 42")
+  assert_eq(round_trip(JWT, "user_jwt_file=tests/data/user.jwt&nkey_seed_file=tests/data/jwt_user.nk") ?? "failed", "order 42")
 }
 
 fn test_the_wrong_seed_is_refused() {
   // The JWT names another user's key: the signature can't match it.
-  let r = refusal(JWT, "user_jwt_file=testdata/user.jwt&nkey_seed_file=testdata/user.nk")
+  let r = refusal(JWT, "user_jwt_file=tests/data/user.jwt&nkey_seed_file=tests/data/user.nk")
   assert_eq(r, "Unauthorized: nats: Authorization Violation")
   // A key the NKey server doesn't know.
   let stranger = scratch("stranger.nk", (nats.new_nkey("user") ?? panic("no key")).seed_text())
@@ -77,7 +77,7 @@ fn test_the_wrong_seed_is_refused() {
 
 fn test_a_server_without_a_nonce() {
   // The token server asks for no signature: the key goes without one.
-  assert_eq(round_trip("nats://montreal-token@127.0.0.1:54225", "nkey_seed_file=testdata/user.nk") ?? "failed", "order 42")
+  assert_eq(round_trip("nats://montreal-token@127.0.0.1:54225", "nkey_seed_file=tests/data/user.nk") ?? "failed", "order 42")
 }
 
 // ================================================================ wrong files and settings
@@ -86,20 +86,20 @@ fn test_missing_and_empty_files() {
   let missing = refusal(NKEY, "creds=/tmp/binx-nats-no-such.creds")
   assert(missing.starts_with("NotFound: nats: can't read the creds file /tmp/binx-nats-no-such.creds: "), missing)
   assert(refusal(NKEY, "nkey_seed_file=/tmp/binx-nats-no-such.nk").starts_with("NotFound: nats: can't read the nkey_seed_file file "))
-  assert(refusal(JWT, "user_jwt_file=/tmp/binx-nats-no-such.jwt&nkey_seed_file=testdata/user.nk").starts_with("NotFound: nats: can't read the user_jwt_file file "))
+  assert(refusal(JWT, "user_jwt_file=/tmp/binx-nats-no-such.jwt&nkey_seed_file=tests/data/user.nk").starts_with("NotFound: nats: can't read the user_jwt_file file "))
 
-  let seed_only = scratch("seed-only.creds", "-----BEGIN USER NKEY SEED-----\n" + (fs.read("testdata/user.nk") ?? "") + "------END USER NKEY SEED------\n")
+  let seed_only = scratch("seed-only.creds", "-----BEGIN USER NKEY SEED-----\n" + (fs.read("tests/data/user.nk") ?? "") + "------END USER NKEY SEED------\n")
   // Its one block is taken as the JWT, as nats.go does: the server refuses it.
   assert_eq(refusal(JWT, "creds={seed_only}"), "Unauthorized: nats: Authorization Violation")
 
-  let jwt_only = scratch("jwt-only.creds", "-----BEGIN NATS USER JWT-----\n" + (fs.read("testdata/user.jwt") ?? "") + "------END NATS USER JWT------\n")
+  let jwt_only = scratch("jwt-only.creds", "-----BEGIN NATS USER JWT-----\n" + (fs.read("tests/data/user.jwt") ?? "") + "------END NATS USER JWT------\n")
   assert_eq(refusal(JWT, "creds={jwt_only}"), "Invalid: nats: no NKey seed in the creds file {jwt_only}")
 
   let empty = scratch("empty", "")
   assert_eq(refusal(JWT, "creds={empty}"), "Invalid: nats: no user JWT in the creds file {empty}")
   assert_eq(refusal(NKEY, "nkey_seed_file={empty}"), "Invalid: nats: no NKey seed in {empty}")
   let two_lines = scratch("two-lines.jwt", "eyJ0eXAi\neyJqdGki\n")
-  assert_eq(refusal(JWT, "user_jwt_file={two_lines}&nkey_seed_file=testdata/jwt_user.nk"), "Invalid: nats: no user JWT in {two_lines}")
+  assert_eq(refusal(JWT, "user_jwt_file={two_lines}&nkey_seed_file=tests/data/jwt_user.nk"), "Invalid: nats: no user JWT in {two_lines}")
   let not_a_seed = scratch("not-a-seed.nk", "SUNOTASEED\n")
   assert_eq(refusal(NKEY, "nkey_seed_file={not_a_seed}"), "Invalid: nats: that isn't an NKey seed")
 }

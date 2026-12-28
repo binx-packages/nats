@@ -692,7 +692,7 @@ fn test_a_token() -> ! {
 // ================================================================ TLS
 
 fn test_tls_after_info() -> ! {
-  let nc = nats.connect("tls://localhost:54226?cacertfile=testdata/ca.pem")?
+  let nc = nats.connect("tls://localhost:54226?cacertfile=tests/data/ca.pem")?
   let subject = fresh("tls")
   let sub = nc.subscribe(subject)?
   nc.publish(subject, "secure")?
@@ -702,7 +702,7 @@ fn test_tls_after_info() -> ! {
 }
 
 fn test_tls_first() -> ! {
-  let nc = nats.connect("nats://localhost:54226?cacertfile=testdata/ca.pem&tls_first=true")?
+  let nc = nats.connect("nats://localhost:54226?cacertfile=tests/data/ca.pem&tls_first=true")?
   nc.flush()?
   assert_eq(nc.connected_url(), "tls://localhost:54226")
   nc.close()
@@ -710,13 +710,13 @@ fn test_tls_first() -> ! {
 
 fn test_a_server_that_requires_tls_gets_it() -> ! {
   // nats:// to a server that requires TLS: upgraded, certificates checked.
-  let nc = nats.connect("nats://localhost:54226?cacertfile=testdata/ca.pem")?
+  let nc = nats.connect("nats://localhost:54226?cacertfile=tests/data/ca.pem")?
   nc.flush()?
   nc.close()
 }
 
 fn test_an_unknown_certificate_authority_is_refused() -> ! {
-  match nats.connect("tls://localhost:54226?cacertfile=testdata/stranger-ca.pem") {
+  match nats.connect("tls://localhost:54226?cacertfile=tests/data/stranger-ca.pem") {
     ok(_) -> panic("a server from an unknown authority was trusted")
     err(e) -> assert_eq(e.message.starts_with("nats: TLS: "), true)
   }
@@ -733,17 +733,17 @@ fn test_tls_to_a_server_without_it() -> ! {
 }
 
 fn test_a_client_certificate() -> ! {
-  let nc = nats.connect("tls://localhost:54227?cacertfile=testdata/ca.pem&certfile=testdata/client.pem&keyfile=testdata/client.key")?
+  let nc = nats.connect("tls://localhost:54227?cacertfile=tests/data/ca.pem&certfile=tests/data/client.pem&keyfile=tests/data/client.key")?
   nc.flush()?
   nc.close()
-  match nats.connect("tls://localhost:54227?cacertfile=testdata/ca.pem&connect_timeout=3000") {
+  match nats.connect("tls://localhost:54227?cacertfile=tests/data/ca.pem&connect_timeout=3000") {
     ok(_) -> panic("got in without a certificate")
     err(e) -> assert_eq(kind_of(e), "Unavailable")
   }
 }
 
 fn test_a_client_certificate_needs_tls() -> ! {
-  match nats.connect("nats://127.0.0.1:54222?certfile=testdata/client.pem&keyfile=testdata/client.key") {
+  match nats.connect("nats://127.0.0.1:54222?certfile=tests/data/client.pem&keyfile=tests/data/client.key") {
     ok(_) -> panic("a certificate without TLS")
     err(e) -> {
       assert_eq(e.message, "nats: a client certificate needs TLS: use tls://")
