@@ -45,7 +45,7 @@ fn test_values_are_put_read_and_removed() -> ! {
   assert_eq(e.key, "montreal")
   assert_eq(e.bucket, "kv_cities")
   assert_eq(e.revision, r1)
-  assert_eq(e.operation, "PUT")
+  assert_eq(e.operation, nats.Put)
   assert_eq(e.created != "", true)
   let r3 = kv.put("montreal", "QC")?
   assert_eq(kv.get("montreal")?.text(), "QC")
@@ -67,7 +67,7 @@ fn test_values_are_put_read_and_removed() -> ! {
   assert_eq(h.len(), 3)
   assert_eq(h[0].text(), "Quebec")
   assert_eq(h[1].revision, r3)
-  assert_eq(h[2].operation, "DEL")
+  assert_eq(h[2].operation, nats.Deleted)
   match kv.get_revision("montreal", h[2].revision) {
     ok(_) -> return Failed("read a marker")
     err(e2) -> assert_eq(kind_of(e2), "NotFound")
@@ -75,7 +75,7 @@ fn test_values_are_put_read_and_removed() -> ! {
   kv.purge("quebec.city")?
   let after = kv.history("quebec.city")?
   assert_eq(after.len(), 1)
-  assert_eq(after[0].operation, "PURGE")
+  assert_eq(after[0].operation, nats.Purged)
   match kv.history("nowhere") {
     ok(_) -> return Failed("history of a key that never was")
     err(e2) -> assert_eq(kind_of(e2), "NotFound")
@@ -169,7 +169,7 @@ fn test_keys_and_buckets_are_listed() -> ! {
   assert_eq(found, true)
   let st = kv.status()?
   assert_eq(st.bucket, "kv_list")
-  assert_eq(st.storage, "file")
+  assert_eq(st.storage, nats.File)
   assert_eq(st.compressed, false)
   // An empty bucket has no keys.
   let empty = bucket(j, "kv_empty", 1)
@@ -185,13 +185,13 @@ fn test_bucket_settings() -> ! {
   c.description = "Sessions in Laval"
   c.ttl_ms = 60_000
   c.max_value_size = 1024
-  c.storage = "memory"
+  c.storage = nats.Memory
   c.compression = true
   c.metadata = {"owner": "laval"}
   let kv = j.create_key_value(c)?
   let st = kv.status()?
   assert_eq(st.ttl_ms, 60_000)
-  assert_eq(st.storage, "memory")
+  assert_eq(st.storage, nats.Memory)
   assert_eq(st.compressed, true)
   assert_eq(st.metadata["owner"] ?? "", "laval")
   var big = "x"
@@ -261,9 +261,9 @@ fn test_a_watch_sees_values_then_changes() -> ! {
   assert_eq(third.key, "ca.laval")
   assert_eq(third.text(), "3")
   let gone = must(w.next_within(5_000), "no marker")?
-  assert_eq(gone.operation, "DEL")
+  assert_eq(gone.operation, nats.Deleted)
   w.stop()
-  assert_eq((w.next_within(2_000) ?? nats.KvEntry("", "stopped", "".to_bytes(), 0, "", 0, "")).key, "stopped")
+  assert_eq((w.next_within(2_000) ?? nats.KvEntry("", "stopped", "".to_bytes(), 0, "", 0, nats.Put)).key, "stopped")
   j.delete_key_value("kv_watch")?
 }
 

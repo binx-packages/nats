@@ -241,14 +241,14 @@ fn test_store_settings() -> ! {
   var c = nats.object_store_config("obj_settings")
   c.description = "Backups"
   c.ttl_ms = 3_600_000
-  c.storage = "memory"
+  c.storage = nats.Memory
   c.compression = true
   c.metadata = {"owner": "sherbrooke"}
   let s = j.create_object_store(c)?
   let st = s.status()?
   assert_eq(st.description, "Backups")
   assert_eq(st.ttl_ms, 3_600_000)
-  assert_eq(st.storage, "memory")
+  assert_eq(st.storage, nats.Memory)
   assert_eq(st.compressed, true)
   assert_eq(st.metadata["owner"] ?? "", "sherbrooke")
   c.description = "Backups, kept"

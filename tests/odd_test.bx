@@ -672,7 +672,7 @@ fn test_while_away_messages_wait_and_flushes_wait() -> ! {
   let events = nc.events()
   let _a = nc.subscribe("a")?
   assert_eq(next_event(events, "disconnected"), "the server closed the connection")
-  assert_eq(nc.status(), "reconnecting")
+  assert_eq(nc.status(), nats.Reconnecting)
   assert_eq(nc.connected_url(), "")
 
   // Kept until it's back, up to reconnect_buffer bytes.
@@ -781,7 +781,7 @@ fn test_a_drain_that_takes_too_long() -> ! {
   let started = time.now_ms()
   nc.drain()?
   assert_eq(time.now_ms() - started < 2_000, true)
-  assert_eq(nc.status(), "closed")
+  assert_eq(nc.status(), nats.Ended)
 }
 
 fn sends_message_and_waits(l: net.Listener) {
@@ -994,7 +994,7 @@ fn test_a_subscription_drained_while_the_connection_drains() -> ! {
   // Its PING waits for a partner: the connection's drain sends it.
   nc.drain()?
   assert_eq(done.receive_within(5_000).value() ?? "", "drained")
-  assert_eq(nc.status(), "closed")
+  assert_eq(nc.status(), nats.Ended)
 }
 
 fn drain_conn(nc: nats.Conn, out: Channel[String]) {
@@ -1009,10 +1009,10 @@ fn test_draining_with_nothing_subscribed() -> ! {
   spawn pongs_in_pairs(l)
   let nc = client(25843, "drain_timeout=200")
   nc.drain()?
-  assert_eq(nc.status(), "closed")
+  assert_eq(nc.status(), nats.Ended)
   // The drain's timer still comes, to a closed connection.
   time.sleep(300)
-  assert_eq(nc.status(), "closed")
+  assert_eq(nc.status(), nats.Ended)
 }
 
 fn test_draining_twice() -> ! {
@@ -1025,11 +1025,11 @@ fn test_draining_twice() -> ! {
   let done: Channel[String] = channel()
   spawn drain_conn(nc, done)
   time.sleep(50)
-  assert_eq(nc.status(), "draining")
+  assert_eq(nc.status(), nats.Draining)
   spawn drain_conn(nc, done)
   assert_eq(done.receive_within(5_000).value() ?? "", "drained")
   assert_eq(done.receive_within(5_000).value() ?? "", "drained")
-  assert_eq(nc.status(), "closed")
+  assert_eq(nc.status(), nats.Ended)
 }
 
 // Holds the drain's PONG until the client's reader has stopped.
@@ -1060,7 +1060,7 @@ fn test_a_subscription_that_ends_before_the_drain_answer() -> ! {
   time.sleep(50)
   go.send(true)
   assert_eq(done.receive_within(5_000).value() ?? "", "drained")
-  assert_eq(nc.status(), "closed")
+  assert_eq(nc.status(), nats.Ended)
 }
 
 fn ask_it(nc: nats.Conn, out: Channel[String]) {
@@ -1125,7 +1125,7 @@ fn test_a_pong_nobody_asked_for() -> ! {
   assert_eq(ready.receive_within(5_000).value() ?? "", "read")
   // Ignored: the next flush still waits for its own PONG.
   nc.flush()?
-  assert_eq(nc.status(), "connected")
+  assert_eq(nc.status(), nats.Connected)
   nc.close()
 }
 

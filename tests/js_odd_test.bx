@@ -534,12 +534,12 @@ fn test_a_watch_that_starts_over() -> ! {
   spawn serve(l, odd_watch(round))
   let kv = nats.KeyValue(js_on(25910, ""), "b", "KV_b", "$KV.b.")
   let w = kv.watch_all()?
-  let e = w.next_within(5_000) ?? nats.KvEntry("", "nothing", "".to_bytes(), 0, "", 0, "")
+  let e = w.next_within(5_000) ?? nats.KvEntry("", "nothing", "".to_bytes(), 0, "", 0, nats.Put)
   assert_eq(e.key, "k")
   assert_eq(e.text(), "value")
   assert_eq(e.revision, 6)
   w.stop()
-  assert_eq((w.next() ?? nats.KvEntry("", "stopped", "".to_bytes(), 0, "", 0, "")).key, "stopped")
+  assert_eq((w.next() ?? nats.KvEntry("", "stopped", "".to_bytes(), 0, "", 0, nats.Put)).key, "stopped")
 }
 
 // The bucket goes while watched: the watch ends.
@@ -577,7 +577,7 @@ fn test_a_watch_ends_with_its_bucket() -> ! {
   spawn serve(l, bucket_goes(round))
   let kv = nats.KeyValue(js_on(25911, ""), "b", "KV_b", "$KV.b.")
   let w = kv.watch_all()?
-  assert_eq((w.next_within(5_000) ?? nats.KvEntry("", "ended", "".to_bytes(), 0, "", 0, "")).key, "ended")
+  assert_eq((w.next_within(5_000) ?? nats.KvEntry("", "ended", "".to_bytes(), 0, "", 0, nats.Put)).key, "ended")
 }
 
 // A consumer that says it has messages, then has none.

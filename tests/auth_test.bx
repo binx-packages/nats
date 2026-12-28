@@ -69,7 +69,7 @@ fn test_the_wrong_seed_is_refused() {
   let r = refusal(JWT, "user_jwt_file=tests/data/user.jwt&nkey_seed_file=tests/data/user.nk")
   assert_eq(r, "Unauthorized: nats: Authorization Violation")
   // A key the NKey server doesn't know.
-  let stranger = scratch("stranger.nk", (nats.new_nkey("user") ?? panic("no key")).seed_text())
+  let stranger = scratch("stranger.nk", nats.new_nkey(nats.UserKey).seed_text())
   assert_eq(refusal(NKEY, "nkey_seed_file={stranger}"), "Unauthorized: nats: Authorization Violation")
   // No key at all.
   assert_eq(refusal(NKEY, "name=nobody"), "Unauthorized: nats: Authorization Violation")
@@ -134,19 +134,15 @@ fn test_known_keys() {
 }
 
 fn test_new_keys_sign_and_verify() {
-  for kind in ["user", "account", "operator", "server", "cluster"] {
-    let k = nats.new_nkey(kind) ?? panic("refused {kind}")
-    let again = nats.nkey(k.seed_text()) ?? panic("can't read back {kind}")
+  for role in nats.Role.all() {
+    let k = nats.new_nkey(role)
+    let again = nats.nkey(k.seed_text()) ?? panic("can't read back {role}")
     assert_eq(again.public_key(), k.public_key())
     let sig = k.sign("nonce".to_bytes())
     assert(nats.nkey_verify(k.public_key(), "nonce".to_bytes(), sig))
     assert(not nats.nkey_verify(k.public_key(), "other".to_bytes(), sig))
   }
-  assert((nats.new_nkey("user") ?? panic("refused")).public_key().starts_with("U"))
-  match nats.new_nkey("admin") {
-    ok(_) -> assert(false, "accepted")
-    err(e) -> assert_eq(e.message, "nats: an NKey is a user, account, operator, server or cluster, got admin")
-  }
+  assert(nats.new_nkey(nats.UserKey).public_key().starts_with("U"))
 }
 
 fn test_text_that_isnt_a_key() {

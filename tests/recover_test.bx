@@ -125,7 +125,7 @@ fn test_without_reconnecting_a_drop_closes_it() -> ! {
   let sub = nc.subscribe("recover-none.{time.now_ms()}")?
   kick(54222, nc)?
   assert_eq(next_event(events, "closed").len() > 0, true)
-  assert_eq(nc.status(), "closed")
+  assert_eq(nc.status(), nats.Ended)
   // Its subscriptions end, saying why.
   assert_eq((sub.next() ?? nats.msg("", "ended")).text(), "ended")
   match nc.publish("x", "y") {

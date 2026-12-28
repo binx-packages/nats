@@ -43,7 +43,7 @@ fn test_a_stream_is_created_read_and_removed() -> ! {
   assert_eq(info.config.max_age_ms, 3_600_000)
   assert_eq(info.config.max_msgs_per_subject, 10)
   assert_eq(info.config.metadata["team"] ?? "", "quebec")
-  assert_eq(info.config.storage, "file")
+  assert_eq(info.config.storage, nats.File)
   assert_eq(info.state.messages, 0)
   // The same settings again: fine. Other settings: Conflict.
   let _same = j.add_stream(cfg)?
@@ -320,9 +320,9 @@ fn test_ephemeral_consumers_and_start_points() -> ! {
     let _p = j.publish("js.eph.n", "{i}")?
   }
   var cfg = nats.ephemeral()
-  cfg.deliver_policy = "by_start_sequence"
+  cfg.deliver_policy = nats.FromSequence
   cfg.opt_start_seq = 3
-  cfg.ack_policy = "none"
+  cfg.ack_policy = nats.AckNone
   let info = j.add_consumer("JS_EPH", cfg)?
   assert_eq(info.config.durable, false)
   assert_eq(info.name != "", true)
@@ -330,7 +330,7 @@ fn test_ephemeral_consumers_and_start_points() -> ! {
   assert_eq(got.len(), 2)
   assert_eq(got[0].text(), "3")
   var last = nats.ephemeral()
-  last.deliver_policy = "last"
+  last.deliver_policy = nats.DeliverLast
   let l = j.add_consumer("JS_EPH", last)?
   assert_eq(j.fetch("JS_EPH", l.name, 10, 300)?[0].text(), "4")
   var durable_without_name = nats.consumer("")

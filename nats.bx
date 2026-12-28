@@ -400,6 +400,14 @@ private fn hex_digit(c: Int) -> Int {
 
 // ================================================================ messages
 
+// What a message with a rollup replaces.
+enum Rollup {
+  // What its subject had.
+  RollupSubject = "sub"
+  // Everything the stream had.
+  RollupAll = "all"
+}
+
 /*
   A message: published with `nc.publish_msg(m)`, or received.
 
@@ -533,10 +541,9 @@ type Msg {
     self.set_header("Nats-TTL", "never")
   }
 
-  // Replaces what the stream has: "sub" on this subject, "all" everything
-  // (the stream must allow_rollup).
-  fn with_rollup(self, what: String) -> Msg {
-    self.set_header("Nats-Rollup", what)
+  // Replaces what the stream has (it must allow_rollup).
+  fn with_rollup(self, what: Rollup) -> Msg {
+    self.set_header("Nats-Rollup", what.text())
   }
 
   // ---------------------------------------------- acknowledging (JetStream)
@@ -661,6 +668,17 @@ enum Event {
 }
 
 // Counters since the connection opened.
+// What a connection is doing.
+enum Status {
+  Connected = "connected"
+  // The connection was lost: trying the servers again.
+  Reconnecting = "reconnecting"
+  // Its subscriptions finish what they received, then it ends.
+  Draining = "draining"
+  // For good: the program closed it, or there were no tries left.
+  Ended = "closed"
+}
+
 type Stats {
   in_msgs: Int
   out_msgs: Int
@@ -830,19 +848,28 @@ type Conn {
     c
   }
 
-  // "connected", "reconnecting", "draining" or "closed".
-  fn status(self) -> String {
-    let reply: Channel[String] = channel()
-    self.box.send(Status(reply))
-    reply.receive_within(5_000).value() ?? "closed"
+  // What it's doing now.
+  fn status(self) -> Status {
+    let reply: Channel[Int] = channel()
+    self.box.send(AskStatus(reply))
+    let state = reply.receive_within(5_000).value() ?? OVER
+    if state == UP {
+      Connected
+    } else if state == DOWN {
+      Reconnecting
+    } else if state == DRAINS {
+      Draining
+    } else {
+      Ended
+    }
   }
 
   fn is_connected(self) -> Bool {
-    self.status() == "connected"
+    self.status() == Connected
   }
 
   fn is_closed(self) -> Bool {
-    self.status() == "closed"
+    self.status() == Ended
   }
 
   fn stats(self) -> Stats {
@@ -976,7 +1003,7 @@ type Sub {
       return Invalid("nats: pending limits are at least 1, got {msgs} messages and {bytes} bytes")
     }
     let reply: Channel[Bool!] = channel()
-    self.conn.box.send(Limits(self.sid, msgs, bytes, reply))
+    self.conn.box.send(SetLimits(self.sid, msgs, bytes, reply))
     let _ = wait_bool(self.conn, reply)?
   }
 
@@ -1270,12 +1297,12 @@ enum Cmd {
   Subscribe(subject: String, queue: String, inbox: Channel[Item], reply: Channel[Int!])
   Unsub(sid: Int, max: Int, reply: Channel[Bool!])
   DrainSub(sid: Int, reply: Channel[Bool!])
-  Limits(sid: Int, msgs: Int, bytes: Int, reply: Channel[Bool!])
+  SetLimits(sid: Int, msgs: Int, bytes: Int, reply: Channel[Bool!])
   Waiting(sid: Int, reply: Channel[Pending])
   Taken(sid: Int, size: Int)
   Gone(sid: Int)
   Listen(out: Channel[Event])
-  Status(reply: Channel[String])
+  AskStatus(reply: Channel[Int])
   About(reply: Channel[Info])
   Counts(reply: Channel[Stats])
   Where(reply: Channel[String])
@@ -1321,6 +1348,13 @@ type PingWait {
   drain_sids: List[Int]
 }
 
+// What a connection is doing, as numbers: its process looks at it for every
+// message (`Status` is what a program sees).
+let UP = 0
+let DOWN = 1
+let DRAINS = 2
+let OVER = 3
+
 // The process that owns a connection.
 type Owner {
   box: Channel[Cmd]
@@ -1332,8 +1366,8 @@ type Owner {
   gen: Int
   reader: Process
   ticker: Process?
-  // "connected", "reconnecting", "draining", "closed".
-  state: String
+  // UP, DOWN, DRAINS or OVER.
+  state: Int
   why: String
   out: List[Bytes]
   out_size: Int
@@ -1358,12 +1392,12 @@ type Owner {
   var fn handle(self, cmd: Cmd) {
     match cmd {
       Got(f, gen) -> {
-        if gen == self.gen and self.state != "closed" {
+        if gen == self.gen and self.state != OVER {
           self.got(f)
         }
       }
       Lost(why, gen) -> {
-        if gen == self.gen and self.state != "closed" and self.state != "reconnecting" {
+        if gen == self.gen and self.state != OVER and self.state != DOWN {
           self.lost(why)
         }
       }
@@ -1375,7 +1409,7 @@ type Owner {
       Subscribe(subject, queue, inbox, reply) -> self.subscribe(subject, queue, inbox, reply)
       Unsub(sid, max, reply) -> self.unsub(sid, max, reply)
       DrainSub(sid, reply) -> self.drain_sub(sid, reply)
-      Limits(sid, msgs, bytes, reply) -> self.limits(sid, msgs, bytes, reply)
+      SetLimits(sid, msgs, bytes, reply) -> self.limits(sid, msgs, bytes, reply)
       Waiting(sid, reply) -> {
         match self.subs[sid] {
           some(s) -> reply.send(Pending(s.pending_msgs, s.pending_bytes, s.dropped))
@@ -1385,17 +1419,17 @@ type Owner {
       Taken(sid, size) -> self.taken(sid, size)
       Gone(sid) -> self.gone(sid)
       Listen(out) -> {
-        if self.state == "closed" {
+        if self.state == OVER {
           out.send(Closed(self.why))
           out.close()
           return
         }
         self.listeners.push(out)
       }
-      Status(reply) -> reply.send(self.state)
+      AskStatus(reply) -> reply.send(self.state)
       About(reply) -> reply.send(self.info)
       Counts(reply) -> reply.send(self.stats)
-      Where(reply) -> reply.send(if self.state == "connected" or self.state == "draining" { server_url(self.server) } else { "" })
+      Where(reply) -> reply.send(if self.state == UP or self.state == DRAINS { server_url(self.server) } else { "" })
       Known(reply) -> {
         var urls: List[String] = []
         for s in self.servers {
@@ -1412,7 +1446,7 @@ type Owner {
 
   // Queued, and written when the process has nothing else to do.
   var fn write(self, data: Bytes) {
-    if self.state == "reconnecting" {
+    if self.state == DOWN {
       return
     }
     self.out.push(data)
@@ -1423,7 +1457,7 @@ type Owner {
   }
 
   var fn write_out(self) {
-    if self.out.len() == 0 or self.state == "closed" or self.state == "reconnecting" {
+    if self.out.len() == 0 or self.state == OVER or self.state == DOWN {
       return
     }
     let data = join_all(self.out)
@@ -1438,7 +1472,7 @@ type Owner {
   // ------------------------------------------------ what the program asks
 
   var fn publish(self, f: Frame, size: Int, reply: Channel[Bool!]) {
-    if self.state == "closed" {
+    if self.state == OVER {
       reply.send(closed_error(self.why))
       return
     }
@@ -1447,7 +1481,7 @@ type Owner {
       reply.send(e)
       return
     }
-    if self.state == "reconnecting" {
+    if self.state == DOWN {
       if self.held_size + f.bytes.len() > self.cfg.reconnect_buffer {
         reply.send(as_error("Unavailable", "nats: reconnecting, and the {self.cfg.reconnect_buffer} bytes kept meanwhile are full", {"reconnecting": "yes"}))
         return
@@ -1463,18 +1497,18 @@ type Owner {
   }
 
   var fn flush(self, reply: Channel[Bool!]) {
-    if self.state == "closed" {
+    if self.state == OVER {
       reply.send(closed_error(self.why))
       return
     }
     self.pings.push(PingWait(reply, []))
-    if self.state != "reconnecting" {
+    if self.state != DOWN {
       self.write("PING\r\n".to_bytes())
     }
   }
 
   var fn ask(self, m: Msg, reply: Channel[Msg!], sent: Channel[String!]) {
-    if self.state == "closed" {
+    if self.state == OVER {
       sent.send(closed_error(self.why))
       return
     }
@@ -1497,11 +1531,11 @@ type Owner {
   }
 
   var fn subscribe(self, subject: String, queue: String, inbox: Channel[Item], reply: Channel[Int!]) {
-    if self.state == "closed" {
+    if self.state == OVER {
       reply.send(closed_error(self.why))
       return
     }
-    if self.state == "draining" {
+    if self.state == DRAINS {
       reply.send(as_error("Unavailable", "nats: the connection is draining: no new subscriptions", {"draining": "yes"}))
       return
     }
@@ -1546,7 +1580,7 @@ type Owner {
           // Every message the server sent before the UNSUB comes before
           // the answer to this ping.
           self.pings.push(PingWait(none, [sid]))
-          if self.state != "reconnecting" {
+          if self.state != DOWN {
             self.write("PING\r\n".to_bytes())
           }
         }
@@ -1711,7 +1745,7 @@ type Owner {
       none -> {}
     }
     for sid in p.drain_sids {
-      if self.state == "draining" {
+      if self.state == DRAINS {
         self.close_sub(sid)
       } else {
         self.end_sub(sid, "drained")
@@ -1777,11 +1811,11 @@ type Owner {
   // ------------------------------------------------ keepalive
 
   var fn tick(self, gen: Int) {
-    if self.state == "draining" and self.drain_by > 0 and time.now_ms() >= self.drain_by {
+    if self.state == DRAINS and self.drain_by > 0 and time.now_ms() >= self.drain_by {
       self.finish("closed")
       return
     }
-    if gen != self.gen or self.state != "connected" and self.state != "draining" {
+    if gen != self.gen or self.state != UP and self.state != DRAINS {
       return
     }
     if self.pings_out >= self.cfg.max_pings_out {
@@ -1796,15 +1830,15 @@ type Owner {
   // ------------------------------------------------ draining and closing
 
   var fn drain(self, reply: Channel[Bool!]) {
-    if self.state == "closed" {
+    if self.state == OVER {
       reply.send(true)
       return
     }
     self.drainers.push(reply)
-    if self.state == "draining" {
+    if self.state == DRAINS {
       return
     }
-    self.state = "draining"
+    self.state = DRAINS
     self.drain_by = time.now_ms() + self.cfg.drain_timeout
     spawn tick_once(self.box, self.cfg.drain_timeout, self.gen)
     var sids: List[Int] = []
@@ -1819,7 +1853,7 @@ type Owner {
 
   // Draining ends when every subscription has, and its messages were read.
   var fn check_drained(self) {
-    if self.state != "draining" or self.subs.len() > 0 {
+    if self.state != DRAINS or self.subs.len() > 0 {
       return
     }
     // The pong for the drain's ping came (no ping waits for subscriptions).
@@ -1838,13 +1872,13 @@ type Owner {
 
   // The connection ended: what was published goes first.
   var fn finish(self, why: String) {
-    if self.state == "closed" {
+    if self.state == OVER {
       return
     }
-    if self.state == "connected" or self.state == "draining" {
+    if self.state == UP or self.state == DRAINS {
       self.write_out()
     }
-    self.state = "closed"
+    self.state = OVER
     if self.why == "" {
       self.why = why
     }
@@ -1889,12 +1923,12 @@ type Owner {
   var fn lost(self, why: String) {
     // A server that said why it closed: that's the reason.
     let reason = if self.why != "" { self.why } else { why }
-    if not self.cfg.reconnect or self.state == "draining" {
+    if not self.cfg.reconnect or self.state == DRAINS {
       self.why = reason
       self.finish(reason)
       return
     }
-    self.state = "reconnecting"
+    self.state = DOWN
     self.why = ""
     self.out = []
     self.out_size = 0
@@ -1947,7 +1981,7 @@ type Owner {
         let jitter = if s.secure { self.cfg.reconnect_jitter_tls } else { self.cfg.reconnect_jitter }
         let ready_at = s.last_try + self.cfg.reconnect_wait + (if jitter > 0 { math.random_int(0, jitter) } else { 0 })
         self.wait_until(ready_at)
-        if self.state != "reconnecting" {
+        if self.state != DOWN {
           return
         }
         var t = s
@@ -1979,7 +2013,7 @@ type Owner {
 
   // Waits until `at`, answering the program meanwhile.
   var fn wait_until(self, at: Int) {
-    while self.state == "reconnecting" {
+    while self.state == DOWN {
       let left = at - time.now_ms()
       if left <= 0 {
         return
@@ -2000,7 +2034,7 @@ type Owner {
     if self.cfg.use_discovered {
       self.discover(l.info)
     }
-    self.state = "connected"
+    self.state = UP
     self.reader = spawn read_frames(l.link, self.box, l.rest, l.info.max_payload, self.gen)
     self.ticker = spawn tick(self.box, self.cfg.ping_interval, self.gen)
     for sid in self.subs.keys() {
@@ -2135,7 +2169,7 @@ private fn tick_once(box: Channel[Cmd], ms: Int, gen: Int) {
 // and writes what's queued whenever nothing else waits.
 private fn run(box: Channel[Cmd], cfg: Config, servers: List[Server], l: Linked, s: Server) {
   let reader = spawn read_frames(l.link, box, l.rest, l.info.max_payload, 0)
-  var o = Owner(box, cfg, l.link, l.info, s, servers, 0, reader, none, "connected", "", [], 0, [], 0, [], 0, {}, 1, 0, "", {}, [], Stats(0, 0, 0, 0, 0), [], [], 0)
+  var o = Owner(box, cfg, l.link, l.info, s, servers, 0, reader, none, UP, "", [], 0, [], 0, [], 0, {}, 1, 0, "", {}, [], Stats(0, 0, 0, 0, 0), [], [], 0)
   if cfg.use_discovered {
     o.discover(l.info)
   }
@@ -2143,14 +2177,14 @@ private fn run(box: Channel[Cmd], cfg: Config, servers: List[Server], l: Linked,
   for cmd in box {
     o.handle(cmd)
     // More already waiting: handle it before writing, to write in batches.
-    while o.state != "closed" {
+    while o.state != OVER {
       match box.receive_within(0).value() {
         some(next) -> o.handle(next)
         none -> break
       }
     }
     o.write_out()
-    if o.state == "closed" {
+    if o.state == OVER {
       // Answer what still comes, so nobody waits for nothing.
       for late in box {
         o.handle(late)
@@ -2910,6 +2944,15 @@ type KeyPair {
   }
 }
 
+// Whose key it is.
+enum Role {
+  UserKey = "user"
+  AccountKey = "account"
+  OperatorKey = "operator"
+  ServerKey = "server"
+  ClusterKey = "cluster"
+}
+
 let USER = 160
 let ACCOUNT = 0
 let OPERATOR = 112
@@ -2929,16 +2972,14 @@ fn nkey(seed: String) -> KeyPair! {
   KeyPair(prefix, raw.slice(2, 34))
 }
 
-// A new random key pair: kind is "user", "account", "operator", "server"
-// or "cluster" (for tests and tools; nsc makes them in production).
-fn new_nkey(kind: String) -> KeyPair! {
-  let prefix = match kind {
-    "user" -> USER
-    "account" -> ACCOUNT
-    "operator" -> OPERATOR
-    "server" -> SERVER
-    "cluster" -> CLUSTER
-    _ -> return Invalid("nats: an NKey is a user, account, operator, server or cluster, got {kind}")
+// A new random key pair (for tests and tools; nsc makes them in production).
+fn new_nkey(role: Role) -> KeyPair {
+  let prefix = match role {
+    UserKey -> USER
+    AccountKey -> ACCOUNT
+    OperatorKey -> OPERATOR
+    ServerKey -> SERVER
+    ClusterKey -> CLUSTER
   }
   KeyPair(prefix, crypto.random_bytes(32))
 }
@@ -3463,7 +3504,7 @@ type JetStream {
     not paused
   }
 
-  // Lets another client of a "pinned_client" group take over.
+  // Lets another client of a `PinnedClient` group take over.
   fn unpin_consumer(self, stream: String, name: String, group: String) -> ! {
     check_name("stream", stream)?
     check_name("consumer", name)?
@@ -3570,7 +3611,7 @@ type JetStream {
     check_name("stream", stream)?
     var c = ephemeral()
     c.filter_subjects = o.filter_subjects
-    c.ack_policy = "none"
+    c.ack_policy = AckNone
     c.deliver_policy = o.deliver_policy
     c.opt_start_seq = o.opt_start_seq
     c.opt_start_time = o.opt_start_time
@@ -3738,12 +3779,12 @@ private fn object_stream(c: ObjectStoreConfig) -> StreamConfig! {
   s.storage = c.storage
   s.replicas = c.replicas
   s.placement = c.placement
-  s.discard = "new"
+  s.discard = DiscardNew
   s.allow_rollup = true
   s.allow_direct = true
   s.metadata = c.metadata
   if c.compression {
-    s.compression = "s2"
+    s.compression = S2
   }
   s
 }
@@ -4037,13 +4078,41 @@ type SubjectTransform {
   dest: String
 }
 
+// How long a stream keeps its messages.
+enum Retention {
+  // Until a limit (`max_msgs`, `max_age_ms`...) removes them.
+  Limits = "limits"
+  // Until every consumer has them.
+  Interest = "interest"
+  // Until one consumer acknowledges them.
+  WorkQueue = "workqueue"
+}
+
+// What a stream at a limit does with one more message.
+enum Discard {
+  // Its oldest message goes.
+  DiscardOld = "old"
+  // The new one is refused.
+  DiscardNew = "new"
+}
+
+// Where the server keeps messages.
+enum Storage {
+  File = "file"
+  // Faster, and gone when every server that has them stops.
+  Memory = "memory"
+}
+
+enum Compression {
+  NoCompression = "none"
+  S2 = "s2"
+}
+
 type StreamConfig {
   name: String
   description: String
   subjects: List[String]
-  // "limits" (keep until a limit), "interest" (until every consumer has
-  // it) or "workqueue" (until one consumer acknowledges it).
-  retention: String
+  retention: Retention
   // -1: no limit.
   max_consumers: Int
   max_msgs: Int
@@ -4052,11 +4121,9 @@ type StreamConfig {
   max_age_ms: Int
   max_msgs_per_subject: Int
   max_msg_size: Int
-  // At a limit: "old" removes the oldest, "new" refuses new messages.
-  discard: String
+  discard: Discard
   discard_new_per_subject: Bool
-  // "file" or "memory".
-  storage: String
+  storage: Storage
   replicas: Int
   // Publishing gets no acknowledgement.
   no_ack: Bool
@@ -4074,8 +4141,7 @@ type StreamConfig {
   // Any server with a copy may answer direct reads, not only the leader.
   allow_direct: Bool
   mirror_direct: Bool
-  // "none" or "s2".
-  compression: String
+  compression: Compression
   first_seq: Int
   republish: Republish?
   subject_transform: SubjectTransform?
@@ -4103,16 +4169,16 @@ fn stream(name: String, subjects: List[String]) -> StreamConfig {
     name: name,
     description: "",
     subjects: subjects,
-    retention: "limits",
+    retention: Limits,
     max_consumers: -1,
     max_msgs: -1,
     max_bytes: -1,
     max_age_ms: 0,
     max_msgs_per_subject: -1,
     max_msg_size: -1,
-    discard: "old",
+    discard: DiscardOld,
     discard_new_per_subject: false,
-    storage: "file",
+    storage: File,
     replicas: 1,
     no_ack: false,
     duplicate_window_ms: 0,
@@ -4125,7 +4191,7 @@ fn stream(name: String, subjects: List[String]) -> StreamConfig {
     allow_rollup: false,
     allow_direct: false,
     mirror_direct: false,
-    compression: "",
+    compression: NoCompression,
     first_seq: 0,
     republish: none,
     subject_transform: none,
@@ -4171,16 +4237,16 @@ private fn stream_json(c: StreamConfig) -> String {
     .text("name", c.name)
     .text("description", c.description)
     .texts("subjects", c.subjects)
-    .text("retention", c.retention)
+    .text("retention", c.retention.text())
     .int("max_consumers", c.max_consumers)
     .int("max_msgs", c.max_msgs)
     .int("max_bytes", c.max_bytes)
     .raw("max_age", "{ns(c.max_age_ms)}")
     .int("max_msgs_per_subject", c.max_msgs_per_subject)
     .int("max_msg_size", c.max_msg_size)
-    .text("discard", c.discard)
+    .text("discard", c.discard.text())
     .flag("discard_new_per_subject", c.discard_new_per_subject)
-    .text("storage", c.storage)
+    .text("storage", c.storage.text())
     .raw("num_replicas", "{c.replicas}")
     .flag("no_ack", c.no_ack)
     .int("duplicate_window", ns(c.duplicate_window_ms))
@@ -4191,7 +4257,7 @@ private fn stream_json(c: StreamConfig) -> String {
     .flag("allow_rollup_hdrs", c.allow_rollup)
     .flag("allow_direct", c.allow_direct)
     .flag("mirror_direct", c.mirror_direct)
-    .text("compression", c.compression)
+    .text("compression", c.compression == S2 ? "s2" : "")
     .int("first_seq", c.first_seq)
     .inner("consumer_limits", obj().int("inactive_threshold", ns(c.consumer_inactive_threshold_ms)).int("max_ack_pending", c.consumer_max_ack_pending))
     .pairs("metadata", c.metadata)
@@ -4258,16 +4324,16 @@ type WireStreamConfig {
   name: String
   description: String?
   subjects: List[String]?
-  retention: String?
+  retention: Retention?
   max_consumers: Int?
   max_msgs: Int?
   max_bytes: Int?
   max_age: Int?
   max_msgs_per_subject: Int?
   max_msg_size: Int?
-  discard: String?
+  discard: Discard?
   discard_new_per_subject: Bool?
-  storage: String?
+  storage: Storage?
   num_replicas: Int?
   no_ack: Bool?
   duplicate_window: Int?
@@ -4280,7 +4346,7 @@ type WireStreamConfig {
   allow_rollup_hdrs: Bool?
   allow_direct: Bool?
   mirror_direct: Bool?
-  compression: String?
+  compression: Compression?
   first_seq: Int?
   republish: WireRepublish?
   subject_transform: WireTransform?
@@ -4324,16 +4390,16 @@ private fn from_wire_stream(w: WireStreamConfig) -> StreamConfig {
     name: w.name,
     description: w.description ?? "",
     subjects: w.subjects ?? [],
-    retention: w.retention ?? "limits",
+    retention: w.retention ?? Limits,
     max_consumers: w.max_consumers ?? -1,
     max_msgs: w.max_msgs ?? -1,
     max_bytes: w.max_bytes ?? -1,
     max_age_ms: ms_of(w.max_age ?? 0),
     max_msgs_per_subject: w.max_msgs_per_subject ?? -1,
     max_msg_size: w.max_msg_size ?? -1,
-    discard: w.discard ?? "old",
+    discard: w.discard ?? DiscardOld,
     discard_new_per_subject: w.discard_new_per_subject ?? false,
-    storage: w.storage ?? "file",
+    storage: w.storage ?? File,
     replicas: w.num_replicas ?? 1,
     no_ack: w.no_ack ?? false,
     duplicate_window_ms: ms_of(w.duplicate_window ?? 0),
@@ -4346,7 +4412,7 @@ private fn from_wire_stream(w: WireStreamConfig) -> StreamConfig {
     allow_rollup: w.allow_rollup_hdrs ?? false,
     allow_direct: w.allow_direct ?? false,
     mirror_direct: w.mirror_direct ?? false,
-    compression: w.compression ?? "none",
+    compression: w.compression ?? NoCompression,
     first_seq: w.first_seq ?? 0,
     republish: republish,
     subject_transform: transform,
@@ -4686,6 +4752,50 @@ type WireSuccess {
 
 // ------------------------------------------------ consumer settings
 
+// Where a consumer starts.
+enum DeliverPolicy {
+  // From the first message there is.
+  DeliverAll = "all"
+  DeliverLast = "last"
+  // Only what comes after the consumer is made.
+  DeliverNew = "new"
+  // From `opt_start_seq`.
+  FromSequence = "by_start_sequence"
+  // From `opt_start_time`.
+  FromTime = "by_start_time"
+  // The last message of each subject, then what comes.
+  LastPerSubject = "last_per_subject"
+}
+
+// What a consumer waits for before it counts a message as done.
+enum AckPolicy {
+  // An acknowledgement of each message.
+  AckExplicit = "explicit"
+  // Acknowledging one covers all before it.
+  AckAll = "all"
+  // Nothing: sent is done.
+  AckNone = "none"
+}
+
+// How fast stored messages come.
+enum ReplayPolicy {
+  ReplayInstant = "instant"
+  // At the pace they were stored.
+  ReplayOriginal = "original"
+}
+
+// Which clients of a priority group get messages.
+enum PriorityPolicy {
+  NoPriority = "none"
+  // Those whose request has a threshold (`min_pending`,
+  // `min_ack_pending`), once it's passed.
+  Overflow = "overflow"
+  // One of them, until it stops asking (servers 2.11+).
+  PinnedClient = "pinned_client"
+  // Requests with the lowest `priority` first (servers 2.12+).
+  Prioritized = "prioritized"
+}
+
 type ConsumerConfig {
   // "" for an ephemeral consumer the server names.
   name: String
@@ -4693,14 +4803,12 @@ type ConsumerConfig {
   // inactive_threshold_ms).
   durable: Bool
   description: String
-  // Where it starts: "all", "last", "new", "by_start_sequence",
-  // "by_start_time" or "last_per_subject".
-  deliver_policy: String
+  // Where it starts.
+  deliver_policy: DeliverPolicy
   opt_start_seq: Int
   // RFC 3339.
   opt_start_time: String
-  // "explicit" (each message), "all" (one ack for all before it) or "none".
-  ack_policy: String
+  ack_policy: AckPolicy
   // How long it waits for an ack before sending again.
   ack_wait_ms: Int
   // How many times a message is sent at most (-1: no limit).
@@ -4709,8 +4817,7 @@ type ConsumerConfig {
   backoff_ms: List[Int]
   // Only messages on these subjects.
   filter_subjects: List[String]
-  // "instant", or "original" (at the pace they were stored).
-  replay_policy: String
+  replay_policy: ReplayPolicy
   rate_limit_bps: Int
   // A percentage of acks reported as advisories, like "100%".
   sample_freq: String
@@ -4730,10 +4837,9 @@ type ConsumerConfig {
   metadata: Map[String, String]
   // Paused until this time (RFC 3339).
   pause_until: String
-  // Pull requests name a group; "overflow", "pinned_client" or
-  // "prioritized" decides which gets messages.
+  // Pull requests name a group; the policy decides which gets messages.
   priority_groups: List[String]
-  priority_policy: String
+  priority_policy: PriorityPolicy
   priority_timeout_ms: Int
   // Push consumers: the subject messages are sent to, and the queue group
   // reading them.
@@ -4749,15 +4855,15 @@ fn consumer(name: String) -> ConsumerConfig {
     name: name,
     durable: true,
     description: "",
-    deliver_policy: "all",
+    deliver_policy: DeliverAll,
     opt_start_seq: 0,
     opt_start_time: "",
-    ack_policy: "explicit",
+    ack_policy: AckExplicit,
     ack_wait_ms: 0,
     max_deliver: 0,
     backoff_ms: [],
     filter_subjects: [],
-    replay_policy: "instant",
+    replay_policy: ReplayInstant,
     rate_limit_bps: 0,
     sample_freq: "",
     max_waiting: 0,
@@ -4772,7 +4878,7 @@ fn consumer(name: String) -> ConsumerConfig {
     metadata: {},
     pause_until: "",
     priority_groups: [],
-    priority_policy: "",
+    priority_policy: NoPriority,
     priority_timeout_ms: 0,
     deliver_subject: "",
     deliver_group: "",
@@ -4794,13 +4900,13 @@ private fn consumer_json(stream: String, c: ConsumerConfig, action: String) -> S
     .text("name", c.name)
     .text("durable_name", if c.durable { c.name } else { "" })
     .text("description", c.description)
-    .text("deliver_policy", c.deliver_policy)
+    .text("deliver_policy", c.deliver_policy.text())
     .int("opt_start_seq", c.opt_start_seq)
     .text("opt_start_time", c.opt_start_time)
-    .text("ack_policy", c.ack_policy)
+    .text("ack_policy", c.ack_policy.text())
     .int("ack_wait", ns(c.ack_wait_ms))
     .int("max_deliver", c.max_deliver)
-    .text("replay_policy", c.replay_policy)
+    .text("replay_policy", c.replay_policy.text())
     .int("rate_limit_bps", c.rate_limit_bps)
     .text("sample_freq", c.sample_freq)
     .int("max_waiting", c.max_waiting)
@@ -4815,7 +4921,7 @@ private fn consumer_json(stream: String, c: ConsumerConfig, action: String) -> S
     .pairs("metadata", c.metadata)
     .text("pause_until", c.pause_until)
     .texts("priority_groups", c.priority_groups)
-    .text("priority_policy", c.priority_policy)
+    .text("priority_policy", c.priority_policy == NoPriority ? "" : c.priority_policy.text())
     .int("priority_timeout", ns(c.priority_timeout_ms))
     .text("deliver_subject", c.deliver_subject)
     .text("deliver_group", c.deliver_group)
@@ -4841,16 +4947,16 @@ type WireConsumerConfig {
   name: String?
   durable_name: String?
   description: String?
-  deliver_policy: String?
+  deliver_policy: DeliverPolicy?
   opt_start_seq: Int?
   opt_start_time: String?
-  ack_policy: String?
+  ack_policy: AckPolicy?
   ack_wait: Int?
   max_deliver: Int?
   backoff: List[Int]?
   filter_subject: String?
   filter_subjects: List[String]?
-  replay_policy: String?
+  replay_policy: ReplayPolicy?
   rate_limit_bps: Int?
   sample_freq: String?
   max_waiting: Int?
@@ -4865,7 +4971,7 @@ type WireConsumerConfig {
   metadata: Map[String, String]?
   pause_until: String?
   priority_groups: List[String]?
-  priority_policy: String?
+  priority_policy: PriorityPolicy?
   priority_timeout: Int?
   deliver_subject: String?
   deliver_group: String?
@@ -4945,15 +5051,15 @@ private fn from_wire_consumer(w: WireConsumerConfig) -> ConsumerConfig {
     name: w.name ?? (w.durable_name ?? ""),
     durable: (w.durable_name ?? "") != "",
     description: w.description ?? "",
-    deliver_policy: w.deliver_policy ?? "all",
+    deliver_policy: w.deliver_policy ?? DeliverAll,
     opt_start_seq: w.opt_start_seq ?? 0,
     opt_start_time: w.opt_start_time ?? "",
-    ack_policy: w.ack_policy ?? "explicit",
+    ack_policy: w.ack_policy ?? AckExplicit,
     ack_wait_ms: ms_of(w.ack_wait ?? 0),
     max_deliver: w.max_deliver ?? -1,
     backoff_ms: backoff,
     filter_subjects: filters,
-    replay_policy: w.replay_policy ?? "instant",
+    replay_policy: w.replay_policy ?? ReplayInstant,
     rate_limit_bps: w.rate_limit_bps ?? 0,
     sample_freq: w.sample_freq ?? "",
     max_waiting: w.max_waiting ?? 0,
@@ -4968,7 +5074,7 @@ private fn from_wire_consumer(w: WireConsumerConfig) -> ConsumerConfig {
     metadata: w.metadata ?? {},
     pause_until: w.pause_until ?? "",
     priority_groups: w.priority_groups ?? [],
-    priority_policy: w.priority_policy ?? "",
+    priority_policy: w.priority_policy ?? NoPriority,
     priority_timeout_ms: ms_of(w.priority_timeout ?? 0),
     deliver_subject: w.deliver_subject ?? "",
     deliver_group: w.deliver_group ?? "",
@@ -5028,11 +5134,11 @@ type PullRequest {
   no_wait: Bool
   // The server sends a heartbeat this often while it has nothing.
   heartbeat_ms: Int
-  // Priority groups: the group, and for "overflow" the thresholds.
+  // Priority groups: the group, and for `Overflow` the thresholds.
   group: String
   min_pending: Int
   min_ack_pending: Int
-  // "prioritized": lower is served first.
+  // `Prioritized`: lower is served first.
   priority: Int
 }
 
@@ -5135,14 +5241,11 @@ type Pull {
 type OrderedConfig {
   // The subjects it reads (empty: all the stream's).
   filter_subjects: List[String]
-  // "all", "last", "new", "by_start_sequence", "by_start_time" or
-  // "last_per_subject".
-  deliver_policy: String
+  deliver_policy: DeliverPolicy
   opt_start_seq: Int
-  // RFC 3339, for "by_start_time".
+  // RFC 3339, for `FromTime`.
   opt_start_time: String
-  // "instant", or "original": at the pace they were stored.
-  replay_policy: String
+  replay_policy: ReplayPolicy
   // Messages without their data (headers and Nats-Msg-Size).
   headers_only: Bool
   // The server removes the consumer after this long without the client.
@@ -5152,7 +5255,7 @@ type OrderedConfig {
 }
 
 fn ordered() -> OrderedConfig {
-  OrderedConfig([], "all", 0, "", "instant", false, 300_000, -1)
+  OrderedConfig([], DeliverAll, 0, "", ReplayInstant, false, 300_000, -1)
 }
 
 type Ordered {
@@ -5315,7 +5418,7 @@ type KvConfig {
   // How long a value is kept (0: forever).
   ttl_ms: Int
   max_bytes: Int
-  storage: String
+  storage: Storage
   replicas: Int
   placement: Placement
   republish: Republish?
@@ -5329,7 +5432,16 @@ type KvConfig {
 
 // A bucket's settings: one value per key, on disk, no limits.
 fn key_value_config(bucket: String) -> KvConfig {
-  KvConfig(bucket, "", -1, 1, 0, -1, "file", 1, Placement("", []), none, none, [], false, {}, 0)
+  KvConfig(bucket, "", -1, 1, 0, -1, File, 1, Placement("", []), none, none, [], false, {}, 0)
+}
+
+// What was done to a key.
+enum Operation {
+  Put = "PUT"
+  // Removed: the values it had stay in its history.
+  Deleted = "DEL"
+  // Removed with its history, by hand or by its age.
+  Purged = "PURGE"
 }
 
 // One value of a key, or the marker of its removal.
@@ -5342,8 +5454,7 @@ type KvEntry {
   created: String
   // For watchers: how many changes came after this one when it was read.
   delta: Int
-  // "PUT", "DEL" or "PURGE".
-  operation: String
+  operation: Operation
 
   fn text(self) -> String {
     self.value.to_string() ?? ""
@@ -5357,7 +5468,7 @@ type KvStatus {
   history: Int
   ttl_ms: Int
   bytes: Int
-  storage: String
+  storage: Storage
   replicas: Int
   compressed: Bool
   metadata: Map[String, String]
@@ -5427,11 +5538,11 @@ private fn kv_stream(c: KvConfig) -> StreamConfig! {
   s.republish = c.republish
   s.allow_rollup = true
   s.deny_delete = true
-  s.discard = "new"
+  s.discard = DiscardNew
   s.allow_direct = true
   s.metadata = c.metadata
   if c.compression {
-    s.compression = "s2"
+    s.compression = S2
   }
   // Duplicates aren't a concern for a bucket: a short window, never longer
   // than its values live.
@@ -5471,12 +5582,22 @@ private fn kv_stream(c: KvConfig) -> StreamConfig! {
 
 private fn kv_status_of(bucket: String, info: StreamInfo) -> KvStatus {
   let c = info.config
-  KvStatus(bucket, info.state.messages, c.max_msgs_per_subject, c.max_age_ms, info.state.bytes, c.storage, c.replicas, c.compression == "s2", c.metadata, c.subject_delete_marker_ttl_ms)
+  KvStatus(bucket, info.state.messages, c.max_msgs_per_subject, c.max_age_ms, info.state.bytes, c.storage, c.replicas, c.compression == S2, c.metadata, c.subject_delete_marker_ttl_ms)
 }
 
-private fn operation_of(headers: Map[String, List[String]]) -> String {
-  let op = first_header(headers, "KV-Operation") ?? "PUT"
-  if op == "" { "PUT" } else { op }
+// What a stored message did to its key. The server leaves markers of its own
+// (2.11+), saying why the last value went: its age, a purge, a removal.
+private fn operation_of(headers: Map[String, List[String]]) -> Operation {
+  match first_header(headers, "KV-Operation") ?? "" {
+    "DEL" -> return Deleted
+    "PURGE" -> return Purged
+    _ -> {}
+  }
+  match first_header(headers, "Nats-Marker-Reason") ?? "" {
+    "MaxAge", "Purge" -> Purged
+    "Remove" -> Deleted
+    _ -> Put
+  }
 }
 
 type KeyValue {
@@ -5517,7 +5638,7 @@ type KeyValue {
     let first = self.js.publish_msg(m) catch Conflict(e) {
       // Removed before: its marker is the last message. Write after it.
       let last = self.last(key)?
-      if last.operation == "PUT" {
+      if last.operation == Put {
         return Conflict("nats: key {key} already has a value", {"key": key, "revision": "{last.revision}"})
       }
       var again = msg_bytes(self.prefix + key, value).expect_last_subject_seq(last.revision)
@@ -5546,7 +5667,7 @@ type KeyValue {
   // A key's value; NotFound if it has none.
   fn get(self, key: String) -> KvEntry! {
     let e = self.last(key)?
-    if e.operation != "PUT" {
+    if e.operation != Put {
       return NotFound("nats: key {key} not found", {"key": key})
     }
     e
@@ -5562,7 +5683,7 @@ type KeyValue {
       return NotFound("nats: key {key} has no revision {revision}", {"key": key})
     }
     let e = self.entry_of(m)
-    if e.operation != "PUT" {
+    if e.operation != Put {
       return NotFound("nats: key {key} was removed at revision {revision}", {"key": key})
     }
     e
@@ -5584,13 +5705,13 @@ type KeyValue {
   // Removes a key: its values stay in its history, with a marker after.
   fn delete(self, key: String) -> ! {
     check_key(key, false)?
-    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", "DEL"))?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", Deleted.text()))?
   }
 
   // The same, only if its revision is still `last`.
   fn delete_if(self, key: String, last: Int) -> ! {
     check_key(key, false)?
-    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", "DEL").expect_last_subject_seq(last)) catch Conflict(e) {
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", Deleted.text()).expect_last_subject_seq(last)) catch Conflict(e) {
       return Conflict("nats: key {key} changed since revision {last}", {"key": key})
     }
   }
@@ -5598,7 +5719,7 @@ type KeyValue {
   // Removes a key and its whole history, leaving only a marker.
   fn purge(self, key: String) -> ! {
     check_key(key, false)?
-    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", "PURGE").with_rollup("sub"))?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", Purged.text()).with_rollup(RollupSubject))?
   }
 
   // Every key that has a value.
@@ -5614,8 +5735,8 @@ type KeyValue {
       filters.push(self.prefix + p)
     }
     var out: List[String] = []
-    for e in self.read_all(filters, "last_per_subject", true)? {
-      if e.operation == "PUT" {
+    for e in self.read_all(filters, LastPerSubject, true)? {
+      if e.operation == Put {
         out.push(e.key)
       }
     }
@@ -5625,7 +5746,7 @@ type KeyValue {
   // Every value a key kept, oldest first, markers included.
   fn history(self, key: String) -> List[KvEntry]! {
     check_key(key, false)?
-    let all = self.read_all([self.prefix + key], "all", false)?
+    let all = self.read_all([self.prefix + key], DeliverAll, false)?
     if all.len() == 0 {
       return NotFound("nats: key {key} not found", {"key": key})
     }
@@ -5633,7 +5754,7 @@ type KeyValue {
   }
 
   // Reads what a temporary consumer has, from start to end.
-  private fn read_all(self, filters: List[String], policy: String, meta_only: Bool) -> List[KvEntry]! {
+  private fn read_all(self, filters: List[String], policy: DeliverPolicy, meta_only: Bool) -> List[KvEntry]! {
     var out: List[KvEntry] = []
     for m in read_subject(self.js, self.stream, filters, policy, meta_only)? {
       out.push(self.watched(m)?)
@@ -5660,19 +5781,19 @@ type KeyValue {
     check_key(pattern, true)?
     var c = ephemeral()
     c.filter_subjects = [self.prefix + pattern]
-    c.ack_policy = "none"
+    c.ack_policy = AckNone
     c.headers_only = o.meta_only
     c.memory_storage = true
     c.inactive_threshold_ms = 30_000
-    c.deliver_policy = "last_per_subject"
+    c.deliver_policy = LastPerSubject
     if o.include_history {
-      c.deliver_policy = "all"
+      c.deliver_policy = DeliverAll
     }
     if o.updates_only {
-      c.deliver_policy = "new"
+      c.deliver_policy = DeliverNew
     }
     if o.resume_from > 0 {
-      c.deliver_policy = "by_start_sequence"
+      c.deliver_policy = FromSequence
       c.opt_start_seq = o.resume_from
     }
     let out: Channel[KvEntry] = channel(256)
@@ -5682,7 +5803,7 @@ type KeyValue {
     let kv = self
     let each = fn(m: Msg, meta: MsgMeta) {
       let e = KvEntry(kv.bucket, m.subject.slice(kv.prefix.len(), m.subject.len()), m.data, meta.stream_seq, time.from_unix_ms(meta.timestamp_ns / 1_000_000).iso(), meta.pending, operation_of(m.headers))
-      if not (o.ignore_deletes and e.operation != "PUT") {
+      if not (o.ignore_deletes and e.operation != Put) {
         out.send(e)
       }
     }
@@ -5698,8 +5819,8 @@ type KeyValue {
   fn purge_deletes(self, older_ms: Int) -> ! {
     // The date, not time.now_ms() (a clock for measuring durations).
     let now = time.now().unix_ms()
-    for e in self.read_all([self.prefix + ">"], "last_per_subject", true)? {
-      if e.operation != "PUT" {
+    for e in self.read_all([self.prefix + ">"], LastPerSubject, true)? {
+      if e.operation != Put {
         let when = (time.parse(e.created) ?? time.from_unix(0)).unix_ms()
         let keep = if is_old(when, now, older_ms) { 0 } else { 1 }
         let _n = self.js.purge(self.stream, self.prefix + e.key, keep, 0)?
@@ -5846,7 +5967,7 @@ private fn ordered_run(r: OrderedRun, each: fn(Msg, MsgMeta), done: fn(String)) 
       done("nats: the ordered consumer was reset more than {max_resets} times")
       return
     }
-    c.deliver_policy = "by_start_sequence"
+    c.deliver_policy = FromSequence
     c.opt_start_seq = last_seq + 1
     c.opt_start_time = ""
   }
@@ -5865,7 +5986,7 @@ type ObjectStoreConfig {
   ttl_ms: Int
   // -1: no limit.
   max_bytes: Int
-  storage: String
+  storage: Storage
   replicas: Int
   placement: Placement
   compression: Bool
@@ -5873,7 +5994,7 @@ type ObjectStoreConfig {
 }
 
 fn object_store_config(bucket: String) -> ObjectStoreConfig {
-  ObjectStoreConfig(bucket, "", 0, -1, "file", 1, Placement("", []), false, {})
+  ObjectStoreConfig(bucket, "", 0, -1, File, 1, Placement("", []), false, {})
 }
 
 // What to store with an object.
@@ -5919,7 +6040,7 @@ type ObjectStoreStatus {
   bucket: String
   description: String
   ttl_ms: Int
-  storage: String
+  storage: Storage
   replicas: Int
   sealed: Bool
   // Bytes stored.
@@ -6004,7 +6125,7 @@ private fn digest_of(data: Bytes) -> String {
 
 private fn object_status_of(bucket: String, info: StreamInfo) -> ObjectStoreStatus {
   let c = info.config
-  ObjectStoreStatus(bucket, c.description, c.max_age_ms, c.storage, c.replicas, c.sealed, info.state.bytes, c.compression == "s2", c.metadata)
+  ObjectStoreStatus(bucket, c.description, c.max_age_ms, c.storage, c.replicas, c.sealed, info.state.bytes, c.compression == S2, c.metadata)
 }
 
 private fn check_object_name(name: String) -> ! {
@@ -6083,7 +6204,7 @@ type ObjectStore {
 
   // The description replaces the previous one (Nats-Rollup).
   private fn write_meta(self, info: ObjectInfo) -> ! {
-    let m = msg(self.meta_subject(info.name), object_json(info)).with_rollup("sub")
+    let m = msg(self.meta_subject(info.name), object_json(info)).with_rollup(RollupSubject)
     let _a = self.js.publish_msg(m)?
   }
 
@@ -6104,7 +6225,7 @@ type ObjectStore {
     if info.size == 0 {
       return "".to_bytes()
     }
-    let msgs = read_subject(self.js, self.stream, [self.chunk_subject(info.nuid)], "all", false)?
+    let msgs = read_subject(self.js, self.stream, [self.chunk_subject(info.nuid)], DeliverAll, false)?
     if msgs.len() == 0 {
       return Failed("nats: object {name}'s data is missing", {"name": name})
     }
@@ -6230,7 +6351,7 @@ type ObjectStore {
 
   fn list_all(self, deleted: Bool) -> List[ObjectInfo]! {
     var out: List[ObjectInfo] = []
-    for m in read_subject(self.js, self.stream, ["$O.{self.bucket}.M.>"], "last_per_subject", false)? {
+    for m in read_subject(self.js, self.stream, ["$O.{self.bucket}.M.>"], LastPerSubject, false)? {
       let info = object_info_of(m.text())?
       if deleted or not info.deleted {
         out.push(info)
@@ -6287,11 +6408,11 @@ type ObjectWatcher {
 
 // Reads every message a temporary consumer has on these subjects, from
 // start to end, in order.
-private fn read_subject(js: JetStream, stream: String, filters: List[String], policy: String, meta_only: Bool) -> List[Msg]! {
+private fn read_subject(js: JetStream, stream: String, filters: List[String], policy: DeliverPolicy, meta_only: Bool) -> List[Msg]! {
   var c = ephemeral()
   c.filter_subjects = filters
   c.deliver_policy = policy
-  c.ack_policy = "none"
+  c.ack_policy = AckNone
   c.headers_only = meta_only
   c.memory_storage = true
   c.inactive_threshold_ms = 30_000

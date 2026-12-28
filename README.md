@@ -121,13 +121,13 @@ let key = nats.nkey("SUAM...")?              // from a seed's text
 print(key.public_key())                       // UDXU...
 let sig = key.sign(nonce)                     // 64 bytes, Ed25519
 nats.nkey_verify(key.public_key(), nonce, sig)  // true
-let fresh = nats.new_nkey("account")?         // user, account, operator, server or cluster
+let fresh = nats.new_nkey(nats.AccountKey)    // or UserKey, OperatorKey, ServerKey, ClusterKey
 print(fresh.seed_text())                      // SA...
 ```
 
 `tests/data/keys/main.bx` shows how to make operator, account and user JWTs with them.
 
-`nc.status()` says `connected`, `reconnecting`, `draining` or `closed`; `nc.connected_url()`, `nc.servers()`, `nc.info()`, `nc.stats()`, `nc.rtt()` and `nc.max_payload()` tell the rest. `nc.drain()` lets every subscription finish what it received, then closes; `nc.close()` closes at once. Passwords and tokens never appear in a failure's message.
+`nc.status()` says `nats.Connected`, `nats.Reconnecting`, `nats.Draining` or `nats.Ended`; `nc.connected_url()`, `nc.servers()`, `nc.info()`, `nc.stats()`, `nc.rtt()` and `nc.max_payload()` tell the rest. `nc.drain()` lets every subscription finish what it received, then closes; `nc.close()` closes at once. Passwords and tokens never appear in a failure's message.
 
 ## Publishing and subscribing
 
@@ -180,7 +180,7 @@ let info = js.create_or_update_stream(orders)?
 print("{info.state.messages} orders kept")
 ```
 
-`StreamConfig` has every setting of JetStream's streams: limits (`max_msgs`, `max_bytes`, `max_age_ms`, `max_msgs_per_subject`, `max_msg_size`), `retention` (`limits`, `interest`, `workqueue`), `discard`, `storage`, `replicas`, `placement`, `mirror` and `sources` (with filters and transforms), `republish`, `subject_transform`, `compression`, `allow_direct`, `allow_rollup`, `deny_delete`, `deny_purge`, `allow_msg_ttl`, `subject_delete_marker_ttl_ms`, `metadata`, and the 2.12 flags (`allow_atomic`, `allow_msg_counter`, `allow_msg_schedules`).
+`StreamConfig` has every setting of JetStream's streams: limits (`max_msgs`, `max_bytes`, `max_age_ms`, `max_msgs_per_subject`, `max_msg_size`), `retention` (`nats.Limits`: until a limit removes them; `nats.Interest`: until every consumer has them; `nats.WorkQueue`: until one acknowledges them), `discard` (`nats.DiscardOld` or `nats.DiscardNew`), `storage` (`nats.File` or `nats.Memory`), `replicas`, `placement`, `mirror` and `sources` (with filters and transforms), `republish`, `subject_transform`, `compression` (`nats.NoCompression` or `nats.S2`), `allow_direct`, `allow_rollup`, `deny_delete`, `deny_purge`, `allow_msg_ttl`, `subject_delete_marker_ttl_ms`, `metadata`, and the 2.12 flags (`allow_atomic`, `allow_msg_counter`, `allow_msg_schedules`).
 
 Also: `add_stream`, `update_stream`, `delete_stream`, `stream_info`, `stream_subjects`, `stream_names`, `streams`, `purge_stream`, `purge` (one subject, keep the last few, or up to a sequence), `get_msg`, `get_last_msg`, `get_next_msg`, `direct_get` (from any copy, with `allow_direct`), `delete_msg` (or erase it), and `account_info`. `nats.jetstream_domain(nc, "hub")` and `nats.jetstream_prefix(nc, "...")` reach JetStream in another domain or account.
 
@@ -193,7 +193,7 @@ let ack = js.publish_msg(nats.msg("orders.new", order_json)
 print("stored as #{ack.seq} in {ack.stream}")
 ```
 
-Expectations (`expect_stream`, `expect_last_seq`, `expect_last_subject_seq`, `expect_last_subject_seq_on`, `expect_last_msg_id`) make a publish fail with `Conflict` instead of storing something out of date. `with_ttl_ms(ms)` and `with_ttl_never()` give one message its own time to live (2.11+), `with_rollup("sub")` replaces what the subject had. `js.publish_async(m)` sends without waiting and gives a future: `.wait()` gets the acknowledgement. The stream stores them in the order of the calls (one sent again, because no one answered while the stream chose its leader, comes later).
+Expectations (`expect_stream`, `expect_last_seq`, `expect_last_subject_seq`, `expect_last_subject_seq_on`, `expect_last_msg_id`) make a publish fail with `Conflict` instead of storing something out of date. `with_ttl_ms(ms)` and `with_ttl_never()` give one message its own time to live (2.11+), `with_rollup(nats.RollupSubject)` replaces what the subject had, and `nats.RollupAll` what the whole stream had. `js.publish_async(m)` sends without waiting and gives a future: `.wait()` gets the acknowledgement. The stream stores them in the order of the calls (one sent again, because no one answered while the stream chose its leader, comes later).
 
 ## JetStream: consumers
 
@@ -226,7 +226,14 @@ let _ = js.add_consumer("ORDERS", c)?
 let shipping = js.push_consume("ORDERS", "shipping")?
 ```
 
-`ConsumerConfig` has every setting of JetStream's consumers: `deliver_policy` (from the start, the last, new ones, a sequence, a time, the last per subject), `ack_policy`, `ack_wait_ms`, `max_deliver`, `backoff_ms`, `filter_subjects`, `max_ack_pending`, `max_waiting`, `headers_only`, `inactive_threshold_ms`, `replicas`, `memory_storage`, `sample_freq`, `metadata`, priority groups (`priority_groups`, `priority_policy`, pinned clients), and push settings.
+`ConsumerConfig` has every setting of JetStream's consumers: `deliver_policy`, `ack_policy`, `replay_policy`, `ack_wait_ms`, `max_deliver`, `backoff_ms`, `filter_subjects`, `max_ack_pending`, `max_waiting`, `headers_only`, `inactive_threshold_ms`, `replicas`, `memory_storage`, `sample_freq`, `metadata`, priority groups (`priority_groups`, `priority_policy`), and push settings.
+
+| Setting | Values |
+|---|---|
+| `deliver_policy` | `nats.DeliverAll` (from the first message, the default), `nats.DeliverLast`, `nats.DeliverNew`, `nats.FromSequence` (with `opt_start_seq`), `nats.FromTime` (with `opt_start_time`), `nats.LastPerSubject` |
+| `ack_policy` | `nats.AckExplicit` (each message, the default), `nats.AckAll` (one covers all before it), `nats.AckNone` |
+| `replay_policy` | `nats.ReplayInstant` (the default), `nats.ReplayOriginal` (at the pace they were stored) |
+| `priority_policy` | `nats.NoPriority` (the default), `nats.Overflow`, `nats.PinnedClient` (2.11+), `nats.Prioritized` (2.12+) |
 
 `js.fetch(stream, consumer, batch, wait_ms)` gets up to `batch` messages at once; `fetch_no_wait` only those ready now; `fetch_with(nats.pull(...))` sets every option. `consume_with(stream, consumer, options)` sets the batch size, byte limit, expiry and heartbeat of a continuous pull. Each message can be `ack()`ed (or `ack_sync()`, which waits for the server), `nak()`ed (or `nak_after(ms)`), extended with `in_progress()`, or ended with `term()` / `term_because(reason)`; `m.metadata()` says its stream, sequences, deliveries and how many wait behind it. Consumers can also be paused (`pause_consumer`, 2.11+), resumed, unpinned, listed and removed.
 

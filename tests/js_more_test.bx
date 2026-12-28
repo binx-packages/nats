@@ -196,7 +196,7 @@ fn test_pinned_clients() -> ! {
   let _s = j.add_stream(fresh(j, "JS_PIN", ["js.pin"]))?
   var c = nats.consumer("pinned")
   c.priority_groups = ["jobs"]
-  c.priority_policy = "pinned_client"
+  c.priority_policy = nats.PinnedClient
   c.priority_timeout_ms = 2_000
   if newer(nc) {
     let _c = j.add_consumer("JS_PIN", c)?
@@ -264,12 +264,109 @@ fn test_keys_with_a_time_to_live() -> ! {
   j.delete_key_value("kv_ttl")?
 }
 
+// When a key's time is up the server leaves a marker of its own, which isn't
+// a value: the key is gone, and its history says so.
+fn test_the_marker_of_a_key_whose_time_was_up() -> ! {
+  let nc = conn()
+  let j = nats.jetstream(nc)
+  if not newer(nc) {
+    return
+  }
+  j.delete_key_value("kv_timeup") catch e {}
+  var c = nats.key_value_config("kv_timeup")
+  // The marker stays long after the value.
+  c.limit_marker_ttl_ms = 60_000
+  let kv = j.create_key_value(c)?
+  let _r = kv.create_with_ttl("session", "abc", 1_000)?
+  time.sleep(2_500)
+  match kv.get("session") {
+    ok(e) -> return Failed("read the marker as the value '{e.text()}'")
+    err(e) -> assert_eq(kind_of(e), "NotFound")
+  }
+  let h = kv.history("session")?
+  assert_eq((h.last() ?? panic("no marker")).operation, nats.Purged)
+  assert_eq(kv.keys()?, [])
+  // It can be created again.
+  let _r2 = kv.create("session", "def")?
+  assert_eq(kv.get("session")?.text(), "def")
+  j.delete_key_value("kv_timeup")?
+}
+
+fn test_every_marker_of_the_server() {
+  assert_eq(nats.operation_of({"Nats-Marker-Reason": ["MaxAge"]}), nats.Purged)
+  assert_eq(nats.operation_of({"Nats-Marker-Reason": ["Purge"]}), nats.Purged)
+  assert_eq(nats.operation_of({"Nats-Marker-Reason": ["Remove"]}), nats.Deleted)
+  assert_eq(nats.operation_of({"KV-Operation": [""]}), nats.Put)
+  assert_eq(nats.operation_of({}), nats.Put)
+}
+
+// Every value of each setting, as the server takes it and gives it back.
+fn test_every_policy_there_and_back() -> ! {
+  let nc = conn()
+  let j = nats.jetstream(nc)
+  for retention in nats.Retention.all() {
+    for discard in nats.Discard.all() {
+      for storage in nats.Storage.all() {
+        for compression in nats.Compression.all() {
+          var s = fresh(j, "JS_POLICY", ["js.policy"])
+          s.retention = retention
+          s.discard = discard
+          s.storage = storage
+          s.compression = compression
+          let got = j.add_stream(s)?.config
+          assert_eq(got.retention, retention)
+          assert_eq(got.discard, discard)
+          assert_eq(got.storage, storage)
+          assert_eq(got.compression, compression)
+        }
+      }
+    }
+  }
+
+  let _s = j.add_stream(fresh(j, "JS_POLICY", ["js.policy"]))?
+  for deliver in nats.DeliverPolicy.all() {
+    for ack in nats.AckPolicy.all() {
+      for replay in nats.ReplayPolicy.all() {
+        var c = nats.consumer("policy-{deliver}-{ack}-{replay}")
+        c.deliver_policy = deliver
+        c.ack_policy = ack
+        c.replay_policy = replay
+        match deliver {
+          FromSequence -> c.opt_start_seq = 1
+          FromTime -> c.opt_start_time = "2026-06-01T00:00:00Z"
+          LastPerSubject -> c.filter_subjects = ["js.policy"]
+          _ -> {}
+        }
+        let got = j.add_consumer("JS_POLICY", c)?.config
+        assert_eq(got.deliver_policy, deliver)
+        assert_eq(got.ack_policy, ack)
+        assert_eq(got.replay_policy, replay)
+      }
+    }
+  }
+
+  // Priority groups are of 2.11, and prioritized ones of 2.12.
+  let minor = nc.info().version.split(".")[1].to_int() ?? 0
+  for priority in nats.PriorityPolicy.all() {
+    let since = priority == nats.Prioritized ? 12 : 11
+    if priority == nats.NoPriority or minor >= since {
+      var c = nats.consumer("priority-{priority}")
+      c.priority_policy = priority
+      if priority != nats.NoPriority {
+        c.priority_groups = ["jobs"]
+      }
+      assert_eq(j.add_consumer("JS_POLICY", c)?.config.priority_policy, priority)
+    }
+  }
+  j.delete_stream("JS_POLICY")?
+}
+
 // ---------------------------------------------------------------- damaged objects
 
 // Writes an object's description by hand, as a damaged or odd one.
 fn describe(j: nats.JetStream, bucket: String, name: String, json: String) -> ! {
   let subject = "$O.{bucket}.M." + base64.encode(name.to_bytes()).replace("+", "-").replace("/", "_")
-  let _a = j.publish_msg(nats.msg(subject, json).with_rollup("sub"))?
+  let _a = j.publish_msg(nats.msg(subject, json).with_rollup(nats.RollupSubject))?
 }
 
 fn test_damaged_objects_are_refused() -> ! {

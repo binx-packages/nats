@@ -45,7 +45,7 @@ fn test_an_ordered_consumer_reads_everything_in_order() -> ! {
   assert_eq(texts(some_of, 2), "laval,gatineau")
   some_of.stop()
   var from = nats.ordered()
-  from.deliver_policy = "by_start_sequence"
+  from.deliver_policy = nats.FromSequence
   from.opt_start_seq = 4
   from.headers_only = true
   let tail = j.ordered_consumer("ORD_CITIES", from)?
