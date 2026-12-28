@@ -1,0 +1,119 @@
+/*
+  Publishing with an answer: the stream has it.
+*/
+
+import json
+import time
+import connection.addresses.{visible}
+import connection.failures.{as_error}
+import connection.tracing.{Asked, answered, asked_of}
+import jetstream.api.{ApiReply, api_error, first_chars}
+import jetstream.contexts.{JetStream}
+import messages.messages.{Msg, msg, msg_bytes}
+import messages.subjects.{visible_subject}
+
+// A publish under way.
+type PubAckFuture {
+  subject: String
+  result: Channel[PubAck!]
+
+  // Waits for the stream's acknowledgement.
+  fn wait(self) -> PubAck! {
+    // The publishing process always answers.
+    let r: PubAck! = self.result.receive() ?? Failed("nats: the publish on {self.subject} ended without an answer")
+    r
+  }
+}
+
+// The server stored the message.
+type PubAck {
+  stream: String
+  seq: Int
+  // Already stored: the same Nats-Msg-Id within the stream's window.
+  duplicate: Bool
+  domain: String
+  // A counter's new total (streams that allow counters).
+  value: String
+}
+
+type WirePubAck {
+  stream: String
+  seq: Int?
+  duplicate: Bool?
+  domain: String?
+  val: String?
+}
+
+extend JetStream {
+  // Publishes and waits until a stream stored it.
+  fn publish(self, subject: String, text: String) -> PubAck! {
+    self.publish_msg(msg(subject, text))
+  }
+
+  fn publish_bytes(self, subject: String, data: Bytes) -> PubAck! {
+    self.publish_msg(msg_bytes(subject, data))
+  }
+
+  // With headers: an id against duplicates, the sequence expected before
+  // it, a time to live (see Msg.with_msg_id and the others).
+  fn publish_msg(self, m: Msg) -> PubAck! {
+    acknowledged(self, m, asked_of(self.conn, m, self.timeout_ms), 2)
+  }
+
+  // Publishes without waiting: the acknowledgement comes later, from
+  // `wait()`. For many messages at once: the stream stores them in the order
+  // of the calls.
+  fn publish_async(self, m: Msg) -> PubAckFuture {
+    publish_later(self, m, 2)
+  }
+}
+
+// The acknowledgement of `m`, sent as `first`; sent again up to `again`
+// times while no one answers.
+private fn acknowledged(js: JetStream, m: Msg, first: Asked!, again: Int) -> PubAck! {
+  // A stream electing its leader has no one answering for a moment.
+  var left = again
+  var asked = first?
+  while true {
+    let answer = answered(js.conn, asked, m, js.timeout_ms) catch e {
+      if (e.fields["no_responders"] ?? "") != "yes" {
+        return e
+      }
+      if left > 0 {
+        left -= 1
+        time.sleep(250)
+        asked = asked_of(js.conn, m, js.timeout_ms)
+        continue
+      }
+      return as_error("Unavailable", "nats: no stream stores {visible_subject(m.subject)}", {"no_responders": "yes"})
+    }
+    return pub_ack_of(answer.text())
+  }
+}
+
+// Sent here, so that the next call's message comes after this one: only the
+// wait is another process's.
+fn publish_later(js: JetStream, m: Msg, again: Int) -> PubAckFuture {
+  let out: Channel[PubAck!] = channel(1)
+  let asked: Asked! = asked_of(js.conn, m, js.timeout_ms)
+  spawn await_ack(js, m, asked, again, out)
+  PubAckFuture(m.subject, out)
+}
+
+private fn await_ack(js: JetStream, m: Msg, asked: Asked!, again: Int, out: Channel[PubAck!]) {
+  out.send(acknowledged(js, m, asked, again))
+}
+
+private fn pub_ack_of(text: String) -> PubAck! {
+  let reply: ApiReply? = json.decode(text)
+  match (reply ?? ApiReply(none)).error {
+    some(err) -> return api_error(err)
+    none -> {}
+  }
+  let w: WirePubAck? = json.decode(text)
+  let a = match w {
+    some(v) -> v
+    none -> return Failed("nats: an acknowledgement this client can't read: {visible(first_chars(text, 200))}")
+  }
+  PubAck(a.stream, a.seq ?? 0, a.duplicate ?? false, a.domain ?? "", a.val ?? "")
+}

@@ -1,0 +1,135 @@
+/*
+  A subscription: its messages, one at a time, in a process of its own.
+*/
+
+import process
+import connection.connections.{Conn}
+import connection.failures.{wait_bool}
+import connection.owner.{Cmd}
+import messages.messages.{Msg}
+
+/*
+  A subscription. Its messages come through its own process: if your
+  code stops reading them, only this subscription fills up (and drops
+  new ones past its pending limits, saying so with a SlowConsumer
+  event), while the connection and everything else carry on.
+*/
+type Sub {
+  sid: Int
+  subject: String
+  queue: String
+  messages: Channel[Msg]
+  ended: Channel[String]
+  conn: Conn
+
+  // The next message; none once the subscription has ended.
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  // The next message within `ms`, or none. Unavailable once the
+  // subscription has ended, with why.
+  fn next_within(self, ms: Int) -> Msg?! {
+    match self.messages.receive_within(ms).value() {
+      some(m) -> return m
+      none -> {}
+    }
+    match self.ended.receive_within(0).value() {
+      some(why) -> {
+        self.ended.send(why)
+        return Unavailable("nats: the subscription has ended: {why}")
+      }
+      none -> {}
+    }
+    none
+  }
+
+  // Stops it: messages already received still come, then it ends.
+  fn unsubscribe(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(owner.Unsub(self.sid, 0, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  /*
+    Ends it by itself once `n` messages in all have come from the server,
+    as Rust's unsubscribe_after: those already received count, and stay
+    readable (if `n` had already come, it ends at once, after them).
+  */
+  fn auto_unsubscribe(self, n: Int) -> ! {
+    if n < 1 {
+      return Invalid("nats: auto_unsubscribe takes at least 1 message, got {n}")
+    }
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(owner.Unsub(self.sid, n, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  // Stops it without losing a message: the server stops sending, and
+  // what it already sent comes through before it ends. Waits for that.
+  fn drain(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(owner.DrainSub(self.sid, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  /*
+    How many messages (and bytes) can wait unread before new ones are
+    dropped (524288 and 64 MB unless the connection's pending_msgs and
+    pending_bytes say otherwise).
+  */
+  fn set_pending_limits(self, msgs: Int, bytes: Int) -> ! {
+    if msgs < 1 or bytes < 1 {
+      return Invalid("nats: pending limits are at least 1, got {msgs} messages and {bytes} bytes")
+    }
+    let reply: Channel[Bool!] = channel()
+    self.conn.box.send(owner.SetLimits(self.sid, msgs, bytes, reply))
+    let _ = wait_bool(self.conn, reply)?
+  }
+
+  // Messages and bytes received but not read yet, and how many were dropped.
+  fn pending(self) -> Pending {
+    let reply: Channel[Pending] = channel()
+    self.conn.box.send(owner.Waiting(self.sid, reply))
+    reply.receive_within(5_000).value() ?? Pending(0, 0, 0)
+  }
+}
+
+type Pending {
+  msgs: Int
+  bytes: Int
+  dropped: Int
+}
+
+// What the connection's process sends a subscription's process.
+enum Item {
+  Deliver(m: Msg, sid: Int)
+  End(why: String)
+}
+
+// A subscription's process: messages from the connection, on to `out`,
+// telling the connection as each is taken (for pending counts).
+fn deliver(inbox: Channel[Item], out: Channel[Msg], ended: Channel[String], conn: Conn) {
+  for item in inbox {
+    match item {
+      Deliver(m, sid) -> {
+        var x = m
+        x.conn = conn
+        out.send(x)
+        conn.box.send(owner.Taken(sid, m.data.len()))
+      }
+      End(why) -> {
+        ended.send(why)
+        out.close()
+        return
+      }
+    }
+  }
+}
+
+// Tells the connection when a subscription's process ends (its messages
+// closed by the program, or it ended), so it unsubscribes.
+fn watch_relay(p: Process, box: Channel[Cmd], sid: Int) {
+  let _ = p.wait()
+  box.send(owner.Gone(sid))
+}

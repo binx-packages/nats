@@ -1,0 +1,265 @@
+/*
+  A message: its text or bytes, its headers, and answering it.
+*/
+
+import math
+import connection.connections.{Conn}
+import jetstream.stream_settings.{ns}
+import messages.subjects.{visible_subject}
+
+// What a message with a rollup replaces.
+enum Rollup {
+  // What its subject had.
+  RollupSubject = "sub"
+  // Everything the stream had.
+  RollupAll = "all"
+}
+
+/*
+  A message: published with `nc.publish_msg(m)`, or received.
+
+    nats.msg("orders.new", json.encode(order))
+      .header("Nats-Msg-Id", "order-{order.id}")
+      .reply_to("orders.answers")
+*/
+type Msg {
+  subject: String
+  reply: String
+  data: Bytes
+  // Header names keep their case; a name can have several values.
+  headers: Map[String, List[String]]
+  // A status the server put in the header (503: no one listening), or 0.
+  status: Int
+  description: String
+  // Received messages: the connection, to answer with `respond`.
+  conn: Conn?
+
+  fn text(self) -> String {
+    self.data.to_string() ?? ""
+  }
+
+  // The first value of a header, or none.
+  fn header_value(self, name: String) -> String? {
+    match self.headers[name] {
+      some(values) -> {
+        if values.len() > 0 {
+          return values[0]
+        }
+        none
+      }
+      none -> none
+    }
+  }
+
+  // Adds a value to a header (a header can have several).
+  fn header(self, name: String, value: String) -> Msg {
+    var m = self
+    var values = m.headers[name] ?? []
+    values.push(value)
+    m.headers[name] = values
+    m
+  }
+
+  // Sets a header to one value, replacing what it had.
+  fn set_header(self, name: String, value: String) -> Msg {
+    var m = self
+    m.headers[name] = [value]
+    m
+  }
+
+  // Where answers go.
+  fn reply_to(self, subject: String) -> Msg {
+    var m = self
+    m.reply = subject
+    m
+  }
+
+  // Answers a request: publishes to its reply subject. Invalid if it
+  // has none (it wasn't a request).
+  fn respond(self, text: String) -> ! {
+    self.respond_bytes(text.to_bytes())
+  }
+
+  fn respond_bytes(self, data: Bytes) -> ! {
+    if self.reply == "" {
+      return Invalid("nats: this message has no reply subject: it wasn't a request")
+    }
+    match self.conn {
+      some(c) -> c.publish_bytes(self.reply, data)
+      none -> Invalid("nats: only a received message can be answered")
+    }
+  }
+
+  fn respond_msg(self, m: Msg) -> ! {
+    if self.reply == "" {
+      return Invalid("nats: this message has no reply subject: it wasn't a request")
+    }
+    match self.conn {
+      some(c) -> {
+        var out = m
+        out.subject = self.reply
+        c.publish_msg(out)
+      }
+      none -> Invalid("nats: only a received message can be answered")
+    }
+  }
+
+  // ---------------------------------------------- publishing to JetStream
+
+  // An id: the stream stores it once, even if it's published again within
+  // its duplicate window (after a lost acknowledgement, say).
+  fn with_msg_id(self, id: String) -> Msg {
+    self.set_header("Nats-Msg-Id", id)
+  }
+
+  // Refused unless the subject is stored by this stream.
+  fn expect_stream(self, name: String) -> Msg {
+    self.set_header("Nats-Expected-Stream", name)
+  }
+
+  // Refused (Conflict) unless the stream's last message has this sequence:
+  // nobody wrote in between.
+  fn expect_last_seq(self, seq: Int) -> Msg {
+    self.set_header("Nats-Expected-Last-Sequence", "{seq}")
+  }
+
+  // The same, for the last message on this subject (0: there is none).
+  fn expect_last_subject_seq(self, seq: Int) -> Msg {
+    self.set_header("Nats-Expected-Last-Subject-Sequence", "{seq}")
+  }
+
+  // The same, for the last message on the subjects matching `filter`.
+  fn expect_last_subject_seq_on(self, filter: String, seq: Int) -> Msg {
+    self.set_header("Nats-Expected-Last-Subject-Sequence", "{seq}").set_header("Nats-Expected-Last-Subject-Sequence-Subject", filter)
+  }
+
+  // Refused unless the stream's last message had this id.
+  fn expect_last_msg_id(self, id: String) -> Msg {
+    self.set_header("Nats-Expected-Last-Msg-Id", id)
+  }
+
+  // Removed after this long (whole seconds; the stream must allow_msg_ttl).
+  fn with_ttl_ms(self, ms: Int) -> Msg {
+    self.set_header("Nats-TTL", "{(ms + 999) / 1000}s")
+  }
+
+  // Kept until removed by hand, whatever the stream's max_age.
+  fn with_ttl_never(self) -> Msg {
+    self.set_header("Nats-TTL", "never")
+  }
+
+  // Replaces what the stream has (it must allow_rollup).
+  fn with_rollup(self, what: Rollup) -> Msg {
+    self.set_header("Nats-Rollup", what.text())
+  }
+
+  // ---------------------------------------------- acknowledging (JetStream)
+
+  // Done with it: the consumer won't send it again.
+  fn ack(self) -> ! {
+    self.ack_with("+ACK")
+  }
+
+  // The same, waiting until the server has recorded it.
+  fn ack_sync(self) -> ! {
+    let c = self.ack_conn()?
+    let _r = c.request(self.reply, "+ACK", 5_000)?
+  }
+
+  // Not done: send it again (now, or after `ms`).
+  fn nak(self) -> ! {
+    self.ack_with("-NAK")
+  }
+
+  fn nak_after(self, ms: Int) -> ! {
+    self.ack_with("-NAK \{\"delay\": {ns(ms)}}")
+  }
+
+  // Still working on it: restarts the time the consumer waits for an ack.
+  fn in_progress(self) -> ! {
+    self.ack_with("+WPI")
+  }
+
+  // Never send it again, even if it wasn't processed.
+  fn term(self) -> ! {
+    self.ack_with("+TERM")
+  }
+
+  fn term_because(self, reason: String) -> ! {
+    self.ack_with("+TERM {reason}")
+  }
+
+  // Where this message is in its stream and its consumer.
+  fn metadata(self) -> MsgMeta! {
+    meta_of(self.reply)
+  }
+
+  private fn ack_with(self, what: String) -> ! {
+    let c = self.ack_conn()?
+    c.publish(self.reply, what)
+  }
+
+  private fn ack_conn(self) -> Conn! {
+    if not self.reply.starts_with("$JS.ACK.") {
+      return Invalid("nats: only a message from a JetStream consumer can be acknowledged")
+    }
+    match self.conn {
+      some(c) -> c
+      none -> return Invalid("nats: only a received message can be acknowledged")
+    }
+  }
+}
+
+// Where a consumer's message is.
+type MsgMeta {
+  stream: String
+  consumer: String
+  // How many times it was sent (1 the first time).
+  delivered: Int
+  stream_seq: Int
+  consumer_seq: Int
+  // When it was stored, in nanoseconds since 1970.
+  timestamp_ns: Int
+  // Messages left for the consumer after this one.
+  pending: Int
+  domain: String
+}
+
+// $JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>
+// or, newer, $JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<...>.<random>
+private fn meta_of(reply: String) -> MsgMeta! {
+  let t = reply.split(".")
+  if t.len() < 9 or t[0] != "$JS" or t[1] != "ACK" {
+    return Invalid("nats: not a JetStream message (its reply subject has no metadata)")
+  }
+  var at = 2
+  var domain = ""
+  if t.len() >= 12 {
+    domain = if t[2] == "_" { "" } else { t[2] }
+    at = 4
+  }
+  let n = fn(i: Int) => t[at + i].to_int() ?? -1
+  if n(2) < 0 or n(3) < 0 or n(4) < 0 or n(5) < 0 or n(6) < 0 {
+    return Invalid("nats: a JetStream reply subject with numbers that aren't: {visible_subject(reply)}")
+  }
+  MsgMeta(t[at], t[at + 1], n(2), n(3), n(4), n(5), n(6), domain)
+}
+
+fn msg(subject: String, text: String) -> Msg {
+  Msg(subject, "", text.to_bytes(), {}, 0, "", none)
+}
+
+fn msg_bytes(subject: String, data: Bytes) -> Msg {
+  Msg(subject, "", data, {}, 0, "", none)
+}
+
+// 22 random characters from 62, as NATS's NUIDs.
+fn nuid() -> String {
+  let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+  var out = ""
+  for i in 0..22 {
+    let n = math.random_int(0, 61)
+    out = out + digits.slice(n, n + 1)
+  }
+  out
+}

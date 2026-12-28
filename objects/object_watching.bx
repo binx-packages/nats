@@ -1,0 +1,57 @@
+/*
+  Watching a store: each object as it changes.
+*/
+
+import jetstream.consumer_settings.{DeliverPolicy, ephemeral}
+import jetstream.contexts.{JetStream}
+import keyvalue.key_watching.{KvWatcher}
+import messages.messages.{Msg}
+import objects.information.{ObjectInfo, object_info_of}
+
+// Changes to a bucket's objects.
+type ObjectWatcher {
+  kv: KvWatcher
+
+  // The next change (a description; deleted ones are marked).
+  fn next_within(self, ms: Int) -> ObjectInfo?! {
+    match self.kv.next_within(ms) {
+      some(e) -> object_info_of(e.text())?
+      none -> none
+    }
+  }
+
+  fn ready_within(self, ms: Int) -> Bool {
+    self.kv.ready.receive_within(ms).value() ?? false
+  }
+
+  fn stop(self) {
+    self.kv.stop()
+  }
+}
+
+// Reads every message a temporary consumer has on these subjects, from
+// start to end, in order.
+fn read_subject(js: JetStream, stream: String, filters: List[String], policy: DeliverPolicy, meta_only: Bool) -> List[Msg]! {
+  var c = ephemeral()
+  c.filter_subjects = filters
+  c.deliver_policy = policy
+  c.ack_policy = consumer_settings.AckNone
+  c.headers_only = meta_only
+  c.memory_storage = true
+  c.inactive_threshold_ms = 30_000
+  let info = js.add_consumer(stream, c)?
+  var out: List[Msg] = []
+  var left = info.pending
+  while left > 0 {
+    let got = js.fetch(stream, info.name, if left > 64 { 64 } else { left }, 5_000)?
+    if got.len() == 0 {
+      break
+    }
+    for m in got {
+      out.push(m)
+    }
+    left -= got.len()
+  }
+  js.delete_consumer(stream, info.name) catch e {}
+  out
+}

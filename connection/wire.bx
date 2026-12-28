@@ -1,0 +1,223 @@
+/*
+  NATS's protocol: frames written and read, and headers.
+*/
+
+import json
+import connection.events.{Info}
+import connection.links.{Link}
+import connection.owner.{Cmd, In}
+import messages.messages.{Msg}
+import messages.subjects.{check_token, visible_subject}
+
+// A PUB or HPUB ready to send, and its size as the server counts it
+// (headers and data).
+type Frame {
+  bytes: Bytes
+  total: Int
+}
+
+// PUB or HPUB: the whole frame, checked against the server's limits.
+fn pub_frame(m: Msg, info: Info) -> Frame! {
+  let reply = if m.reply != "" { " {m.reply}" } else { "" }
+  if m.headers.len() == 0 {
+    too_big(m.data.len(), info)?
+    return Frame("PUB {m.subject}{reply} {m.data.len()}\r\n".to_bytes() + m.data + crlf(), m.data.len())
+  }
+  if not (info.headers ?? false) {
+    return Invalid("nats: this server doesn't take headers (NATS 2.2 and later do)")
+  }
+  let h = encode_headers(m.headers)?
+  let total = h.len() + m.data.len()
+  too_big(total, info)?
+  Frame("HPUB {m.subject}{reply} {h.len()} {total}\r\n".to_bytes() + h + m.data + crlf(), total)
+}
+
+fn too_big(total: Int, info: Info) -> ! {
+  if total > info.max_payload {
+    return Invalid("nats: a message of {total} bytes (headers included), more than the {info.max_payload} the server takes", {"max_payload": "{info.max_payload}"})
+  }
+}
+
+private fn crlf() -> Bytes {
+  "\r\n".to_bytes()
+}
+
+// NATS/1.0, then a line per value, then a blank line.
+private fn encode_headers(headers: Map[String, List[String]]) -> Bytes! {
+  var text = "NATS/1.0\r\n"
+  for name in headers.keys() {
+    if name == "" or name.contains(":") {
+      return Invalid("nats: a header name can't be empty or contain a colon: {visible_subject(name)}")
+    }
+    check_token("header name", name)?
+    for v in headers[name] ?? [] {
+      if v.contains("\r") or v.contains("\n") {
+        return Invalid("nats: a header value can't contain a line break (header {name})")
+      }
+      text = text + "{name}: {v}\r\n"
+    }
+  }
+  (text + "\r\n").to_bytes()
+}
+
+type Head {
+  headers: Map[String, List[String]]
+  status: Int
+  description: String
+}
+
+// The headers of a received message (HMSG).
+fn decode_headers(b: Bytes) -> Head! {
+  let text = b.to_string() ?? ""
+  let lines = text.split("\r\n")
+  let first = lines[0]
+  if not first.starts_with("NATS/1.0") {
+    return Failed("nats: headers that don't start with NATS/1.0")
+  }
+  var status = 0
+  var description = ""
+  let after = first.slice(8, first.len()).trim()
+  if after != "" {
+    let space = after.find(" ") ?? after.len()
+    status = after.slice(0, space).to_int() ?? 0
+    description = after.slice(space, after.len()).trim()
+  }
+  var headers: Map[String, List[String]] = {}
+  var i = 1
+  while i < lines.len() {
+    let line = lines[i]
+    i += 1
+    if line == "" {
+      continue
+    }
+    let colon = line.find(":") ?? -1
+    if colon <= 0 {
+      return Failed("nats: a header line without a name: {visible_subject(line)}")
+    }
+    let name = line.slice(0, colon)
+    var values = headers[name] ?? []
+    values.push(line.slice(colon + 1, line.len()).trim())
+    headers[name] = values
+  }
+  Head(headers, status, description)
+}
+
+// The reader: frames from the socket, to the connection's process.
+fn read_frames(link: Link, box: Channel[Cmd], rest: Bytes, max_payload: Int, gen: Int) {
+  var buf = rest
+  var at = 0
+  while true {
+    let step = parse(buf, at, max_payload) catch e {
+      box.send(owner.Lost(e.message, gen))
+      return
+    }
+    match step {
+      some(p) -> {
+        box.send(owner.Got(p.item, gen))
+        at = p.next
+        continue
+      }
+      none -> {}
+    }
+    if at > 0 {
+      buf = buf.slice(at, buf.len())
+      at = 0
+    }
+    match link.recv() {
+      some(chunk) -> buf = buf + chunk
+      none -> {
+        box.send(owner.Lost("the server closed the connection", gen))
+        return
+      }
+    }
+  }
+}
+
+type Parsed {
+  item: In
+  next: Int
+}
+
+// The next thing the server sent, from `at`: none until it has all come.
+fn parse(buf: Bytes, at: Int, max_payload: Int) -> Parsed?! {
+  let end = find_crlf(buf, at)
+  if end < 0 {
+    if buf.len() - at > 65_536 + 1_024 {
+      return Failed("nats: a line of more than 64 KB from the server")
+    }
+    return none
+  }
+  let line = buf.slice(at, end).to_string() ?? ""
+  let space = line.find(" ") ?? line.len()
+  let op = line.slice(0, space).upper()
+  let args = line.slice(space, line.len()).trim()
+  let after = end + 2
+  match op {
+    "MSG" -> {
+      let parts = split_args(args)
+      if parts.len() != 3 and parts.len() != 4 {
+        return Failed("nats: a MSG line that can't be read")
+      }
+      let size = parts[parts.len() - 1].to_int() ?? -1
+      if size < 0 or size > max_payload + 1_024 {
+        return Failed("nats: a message of an impossible size")
+      }
+      if buf.len() < after + size + 2 {
+        return none
+      }
+      let reply = if parts.len() == 4 { parts[2] } else { "" }
+      let sid = parts[1].to_int() ?? -1
+      return Parsed(owner.M(parts[0], sid, reply, "".to_bytes(), buf.slice(after, after + size)), after + size + 2)
+    }
+    "HMSG" -> {
+      let parts = split_args(args)
+      if parts.len() != 4 and parts.len() != 5 {
+        return Failed("nats: an HMSG line that can't be read")
+      }
+      let hsize = parts[parts.len() - 2].to_int() ?? -1
+      let total = parts[parts.len() - 1].to_int() ?? -1
+      if hsize < 0 or total < hsize or total > max_payload + 65_536 {
+        return Failed("nats: a message of an impossible size")
+      }
+      if buf.len() < after + total + 2 {
+        return none
+      }
+      let reply = if parts.len() == 5 { parts[2] } else { "" }
+      let sid = parts[1].to_int() ?? -1
+      return Parsed(owner.M(parts[0], sid, reply, buf.slice(after, after + hsize), buf.slice(after + hsize, after + total)), after + total + 2)
+    }
+    "PING" -> return Parsed(owner.Ping, after)
+    "PONG" -> return Parsed(owner.Pong, after)
+    "+OK" -> return Parsed(owner.Ok, after)
+    "-ERR" -> return Parsed(owner.Err(args), after)
+    "INFO" -> {
+      let info: Info? = json.decode(args)
+      match info {
+        some(i) -> return Parsed(owner.Hello(i, args), after)
+        none -> Failed("nats: an INFO that can't be read")
+      }
+    }
+    _ -> Failed("nats: something the server sent that NATS doesn't have: {visible_subject(op)}")
+  }
+}
+
+private fn split_args(s: String) -> List[String] {
+  var out: List[String] = []
+  for p in s.split(" ") {
+    if p != "" {
+      out.push(p)
+    }
+  }
+  out
+}
+
+private fn find_crlf(b: Bytes, from: Int) -> Int {
+  var i = from
+  while i + 1 < b.len() {
+    if b.byte(i) == 13 and b.byte(i + 1) == 10 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}

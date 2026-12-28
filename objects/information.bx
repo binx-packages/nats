@@ -1,0 +1,127 @@
+/*
+  What a store knows of an object: its name, size and digest.
+*/
+
+import base64
+import crypto
+import json
+import jetstream.api.{obj}
+
+// What to store with an object.
+type ObjectMeta {
+  name: String
+  description: String
+  headers: Map[String, List[String]]
+  metadata: Map[String, String]
+  // Bytes per chunk (0: 128 KB).
+  chunk_size: Int
+}
+
+fn object(name: String) -> ObjectMeta {
+  ObjectMeta(name, "", {}, {}, 0)
+}
+
+// Another object (or a whole bucket, if name is "") an object points to.
+type ObjectLink {
+  bucket: String
+  name: String
+}
+
+type ObjectInfo {
+  name: String
+  description: String
+  headers: Map[String, List[String]]
+  metadata: Map[String, String]
+  bucket: String
+  // Where its chunks are.
+  nuid: String
+  size: Int
+  // RFC 3339.
+  modified: String
+  chunks: Int
+  // "SHA-256=" and the hash, in URL-safe base64.
+  digest: String
+  deleted: Bool
+  link: ObjectLink?
+  chunk_size: Int
+}
+
+type WireLink {
+  bucket: String
+  name: String?
+}
+
+type WireObjectOptions {
+  link: WireLink?
+  max_chunk_size: Int?
+}
+
+type WireObjectInfo {
+  name: String
+  description: String?
+  headers: Map[String, List[String]]?
+  metadata: Map[String, String]?
+  options: WireObjectOptions?
+  bucket: String
+  nuid: String
+  size: Int?
+  mtime: String?
+  chunks: Int?
+  digest: String?
+  deleted: Bool?
+}
+
+fn object_info_of(text: String) -> ObjectInfo! {
+  let w: WireObjectInfo? = json.decode(text)
+  let i = match w {
+    some(v) -> v
+    none -> return Failed("nats: an object description this client can't read")
+  }
+  let o = i.options ?? WireObjectOptions(none, none)
+  var link: ObjectLink? = none
+  match o.link {
+    some(l) -> link = ObjectLink(l.bucket, l.name ?? "")
+    none -> {}
+  }
+  ObjectInfo(i.name, i.description ?? "", i.headers ?? {}, i.metadata ?? {}, i.bucket, i.nuid, i.size ?? 0, i.mtime ?? "", i.chunks ?? 0, i.digest ?? "", i.deleted ?? false, link, o.max_chunk_size ?? 0)
+}
+
+fn object_json(i: ObjectInfo) -> String {
+  var options = obj().int("max_chunk_size", i.chunk_size)
+  match i.link {
+    some(l) -> options = options.inner("link", obj().raw("bucket", json.encode(l.bucket)).text("name", l.name))
+    none -> {}
+  }
+  var o = obj()
+    .raw("name", json.encode(i.name))
+    .text("description", i.description)
+    .pairs("metadata", i.metadata)
+    .inner("options", options)
+    .raw("bucket", json.encode(i.bucket))
+    .raw("nuid", json.encode(i.nuid))
+    .raw("size", "{i.size}")
+    .raw("mtime", json.encode(i.modified))
+    .raw("chunks", "{i.chunks}")
+    .text("digest", i.digest)
+    .flag("deleted", i.deleted)
+  if i.headers.len() > 0 {
+    o = o.raw("headers", json.encode(i.headers))
+  }
+  o.done()
+}
+
+// Base64 with - and _ instead of + and / (padding kept), as Go's
+// URLEncoding: safe in a subject.
+fn url_base64(b: Bytes) -> String {
+  base64.encode(b).replace("+", "-").replace("/", "_")
+}
+
+fn digest_of(data: Bytes) -> String {
+  "SHA-256=" + url_base64(crypto.sha256(data))
+}
+
+fn check_object_name(name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: an object needs a name")
+  }
+}

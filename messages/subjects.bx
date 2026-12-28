@@ -1,0 +1,55 @@
+/*
+  Subjects and tokens that are allowed.
+*/
+
+/*
+  Subjects are tokens separated by dots, without spaces or control
+  characters; `*` and `>` (the last token) are wildcards, only for
+  subscribing. Checked before sending, so a subject can never add a
+  command of its own.
+*/
+fn check_subject(subject: String, wildcards: Bool) -> ! {
+  if subject == "" {
+    return Invalid("nats: a subject can't be empty")
+  }
+  let tokens = subject.split(".")
+  var i = 0
+  for t in tokens {
+    if t == "" {
+      return Invalid("nats: a subject has no empty token (two dots, or a dot at an end): {visible_subject(subject)}")
+    }
+    check_token("subject", t)?
+    if (t == "*" or t == ">") and not wildcards {
+      return Invalid("nats: wildcards (* and >) are for subscribing, not publishing: {visible_subject(subject)}")
+    }
+    if t == ">" and i != tokens.len() - 1 {
+      return Invalid("nats: > is only the last token of a subject: {visible_subject(subject)}")
+    }
+    i += 1
+  }
+}
+
+fn check_token(what: String, t: String) -> ! {
+  let b = t.to_bytes()
+  var i = 0
+  while i < b.len() {
+    let c = b.byte(i)
+    if c <= 32 or c == 127 {
+      return Invalid("nats: a {what} can't contain spaces or control characters: {visible_subject(t)}")
+    }
+    i += 1
+  }
+}
+
+// A subject shown in a message: never more than 200 bytes, control characters as ?.
+fn visible_subject(s: String) -> String {
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+  while i < b.len() and i < 200 {
+    let c = b.byte(i)
+    out.push(if c < 32 or c == 127 { 63 } else { c })
+    i += 1
+  }
+  (Bytes.from_list(out) ?? "".to_bytes()).to_string() ?? "?"
+}

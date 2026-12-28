@@ -1,0 +1,259 @@
+/*
+  Messages asked for: a batch at a time, or continuously.
+*/
+
+import time
+import jetstream.api.{check_name, obj}
+import jetstream.contexts.{JetStream}
+import jetstream.stored.{first_header}
+import jetstream.stream_settings.{ns}
+import messages.messages.{Msg, msg}
+import messages.subscriptions.{Sub}
+
+// One request for messages.
+type PullRequest {
+  // At most this many messages, and this many bytes (0: no byte limit).
+  batch: Int
+  max_bytes: Int
+  // How long the server keeps the request open.
+  expires_ms: Int
+  // Answer at once with what there is, even nothing.
+  no_wait: Bool
+  // The server sends a heartbeat this often while it has nothing.
+  heartbeat_ms: Int
+  // Priority groups: the group, and for `Overflow` the thresholds.
+  group: String
+  min_pending: Int
+  min_ack_pending: Int
+  // `Prioritized`: lower is served first.
+  priority: Int
+}
+
+// Settings for consume: how many messages it asks for at a time, and how
+// it notices a server that went quiet.
+type ConsumeOptions {
+  batch: Int
+  max_bytes: Int
+  expires_ms: Int
+  heartbeat_ms: Int
+}
+
+// Messages from a consumer, as they come: the next ones are asked for
+// before these run out.
+type Pull {
+  messages: Channel[Msg]
+  // Why it stopped (the consumer deleted, the connection closed...).
+  ended: Channel[String]
+  sub: Sub
+
+  // The next message; none once stopped.
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  // The next message within `ms`, or none.
+  fn next_within(self, ms: Int) -> Msg? {
+    self.messages.receive_within(ms).value()
+  }
+
+  // Stops asking for more.
+  fn stop(self) {
+    self.sub.unsubscribe() catch e {}
+    self.messages.close()
+  }
+}
+
+extend JetStream {
+  // Up to `batch` messages, waiting at most `wait_ms` for them to come.
+  // Fewer (or none) when the time is up.
+  fn fetch(self, stream: String, consumer: String, batch: Int, wait_ms: Int) -> List[Msg]! {
+    self.fetch_with(stream, consumer, pull(batch, wait_ms))
+  }
+
+  // What's there now, up to `batch`, without waiting for more.
+  fn fetch_no_wait(self, stream: String, consumer: String, batch: Int) -> List[Msg]! {
+    var r = pull(batch, 0)
+    r.no_wait = true
+    self.fetch_with(stream, consumer, r)
+  }
+
+  fn fetch_with(self, stream: String, consumer: String, r: PullRequest) -> List[Msg]! {
+    check_name("stream", stream)?
+    check_name("consumer", consumer)?
+    if r.batch < 1 {
+      return Invalid("nats: a fetch asks for at least 1 message, got {r.batch}")
+    }
+    if not r.no_wait and r.expires_ms < 1 {
+      return Invalid("nats: a fetch waits at least 1 ms, got {r.expires_ms}")
+    }
+    let sub = self.conn.subscribe(self.conn.new_inbox())?
+    let subject = "{self.prefix}.CONSUMER.MSG.NEXT.{stream}.{consumer}"
+    self.conn.publish_msg(msg(subject, pull_json(r, "")).reply_to(sub.subject)) catch e {
+      sub.unsubscribe() catch e2 {}
+      return e
+    }
+    // The server answers when the time is up: wait a little longer.
+    let wait = if r.no_wait { self.timeout_ms } else { r.expires_ms + 1_000 }
+    let deadline = time.now_ms() + wait
+    var out: List[Msg] = []
+    while out.len() < r.batch {
+      let left = deadline - time.now_ms()
+      let got = sub.next_within(if left > 0 { left } else { 0 }) catch e {
+        break
+      }
+      match got {
+        some(m) -> {
+          let what = pull_status(m) catch e {
+            sub.unsubscribe() catch e2 {}
+            if out.len() > 0 {
+              return out
+            }
+            return e
+          }
+          if what == "done" {
+            break
+          }
+          if what == "data" {
+            out.push(m)
+          }
+        }
+        none -> break
+      }
+    }
+    sub.unsubscribe() catch e {}
+    out
+  }
+
+  // Reads continuously: messages come through Pull.next as the server has
+  // them, asked for ahead of time in batches.
+  fn consume(self, stream: String, consumer: String) -> Pull! {
+    self.consume_with(stream, consumer, consume_options())
+  }
+
+  fn consume_with(self, stream: String, consumer: String, o: ConsumeOptions) -> Pull! {
+    check_name("stream", stream)?
+    check_name("consumer", consumer)?
+    if o.batch < 1 {
+      return Invalid("nats: consume asks for at least 1 message at a time, got {o.batch}")
+    }
+    if o.heartbeat_ms < 1 or o.heartbeat_ms * 2 > o.expires_ms {
+      return Invalid("nats: consume's heartbeat must be at most half its expiry ({o.heartbeat_ms} and {o.expires_ms} ms)")
+    }
+    // The consumer must exist: a clear failure now, not silence later.
+    let _info = self.consumer_info(stream, consumer)?
+    let sub = self.conn.subscribe(self.conn.new_inbox())?
+    let out: Channel[Msg] = channel(o.batch)
+    let ended: Channel[String] = channel(1)
+    spawn pump(self, "{self.prefix}.CONSUMER.MSG.NEXT.{stream}.{consumer}", sub, o, out, ended)
+    Pull(out, ended, sub)
+  }
+}
+
+fn pull(batch: Int, expires_ms: Int) -> PullRequest {
+  PullRequest(batch, 0, expires_ms, false, 0, "", 0, 0, 0)
+}
+
+private fn pull_json(r: PullRequest, pin: String) -> String {
+  obj()
+    .raw("batch", "{r.batch}")
+    .int("max_bytes", r.max_bytes)
+    .int("expires", ns(r.expires_ms))
+    .flag("no_wait", r.no_wait)
+    .int("idle_heartbeat", ns(r.heartbeat_ms))
+    .text("group", r.group)
+    .int("min_pending", r.min_pending)
+    .int("min_ack_pending", r.min_ack_pending)
+    .int("priority", r.priority)
+    .text("id", pin)
+    .done()
+}
+
+// What a status message from a pull request means: "data" (a message),
+// "beat" (a heartbeat), "done" (the request ended), or a failure.
+private fn pull_status(m: Msg) -> String! {
+  if m.status == 0 {
+    return "data"
+  }
+  if m.status == 100 {
+    return "beat"
+  }
+  if m.status == 404 or m.status == 408 {
+    return "done"
+  }
+  let what = m.description.lower()
+  if m.status == 409 {
+    if what.contains("message size exceeds maxbytes") or what.contains("leadership change") or what.contains("batch completed") {
+      return "done"
+    }
+    if what.contains("consumer deleted") {
+      return NotFound("nats: JetStream: the consumer was deleted", {"code": "409"})
+    }
+    return Conflict("nats: JetStream: {m.description}", {"code": "409"})
+  }
+  // No one listens on the consumer's subject.
+  if m.status == 503 {
+    return NotFound("nats: JetStream: no such consumer (or JetStream isn't enabled)", {"code": "503"})
+  }
+  if m.status == 423 {
+    return Conflict("nats: JetStream: {m.description} (another client is pinned)", {"code": "423"})
+  }
+  if m.status == 400 {
+    return Invalid("nats: JetStream: {m.description}", {"code": "400"})
+  }
+  Failed("nats: JetStream: {m.status} {m.description}", {"code": "{m.status}"})
+}
+
+fn consume_options() -> ConsumeOptions {
+  ConsumeOptions(100, 0, 30_000, 10_000)
+}
+
+private fn pump(js: JetStream, subject: String, sub: Sub, o: ConsumeOptions, out: Channel[Msg], ended: Channel[String]) {
+  var pending = 0
+  var ask = true
+  while true {
+    if ask or pending <= o.batch / 2 {
+      let want = o.batch - pending
+      let body = pull_json(PullRequest(want, o.max_bytes, o.expires_ms, false, o.heartbeat_ms, "", 0, 0, 0), "")
+      // A pull that can't go out is a lost pull: the heartbeat check
+      // below asks again, and a closed connection ends the subscription.
+      js.conn.publish_msg(msg(subject, body).reply_to(sub.subject)) catch e {}
+      pending += want
+      ask = false
+    }
+    // Two heartbeats missed: the request is lost (a reconnect, a new
+    // leader). Ask again.
+    let got = sub.next_within(o.heartbeat_ms * 2) catch e {
+      ended.send(e.message)
+      out.close()
+      return
+    }
+    match got {
+      some(m) -> {
+        let what = pull_status(m) catch e {
+          ended.send(e.message)
+          out.close()
+          return
+        }
+        match what {
+          "data" -> {
+            pending -= 1
+            out.send(m)
+          }
+          "done" -> {
+            // What the ended request still owed.
+            let left = (first_header(m.headers, "Nats-Pending-Messages") ?? "").to_int() ?? pending
+            pending -= left
+            if pending < 0 {
+              pending = 0
+            }
+          }
+          _ -> {}
+        }
+      }
+      none -> {
+        pending = 0
+        ask = true
+      }
+    }
+  }
+}

@@ -1,0 +1,195 @@
+/*
+  A consumer's settings, and how the server writes them.
+*/
+
+import jetstream.api.{obj}
+import jetstream.stream_settings.{ns}
+
+// Where a consumer starts.
+enum DeliverPolicy {
+  // From the first message there is.
+  DeliverAll = "all"
+  DeliverLast = "last"
+  // Only what comes after the consumer is made.
+  DeliverNew = "new"
+  // From `opt_start_seq`.
+  FromSequence = "by_start_sequence"
+  // From `opt_start_time`.
+  FromTime = "by_start_time"
+  // The last message of each subject, then what comes.
+  LastPerSubject = "last_per_subject"
+}
+
+// What a consumer waits for before it counts a message as done.
+enum AckPolicy {
+  // An acknowledgement of each message.
+  AckExplicit = "explicit"
+  // Acknowledging one covers all before it.
+  AckAll = "all"
+  // Nothing: sent is done.
+  AckNone = "none"
+}
+
+// How fast stored messages come.
+enum ReplayPolicy {
+  ReplayInstant = "instant"
+  // At the pace they were stored.
+  ReplayOriginal = "original"
+}
+
+// Which clients of a priority group get messages.
+enum PriorityPolicy {
+  NoPriority = "none"
+  // Those whose request has a threshold (`min_pending`,
+  // `min_ack_pending`), once it's passed.
+  Overflow = "overflow"
+  // One of them, until it stops asking (servers 2.11+).
+  PinnedClient = "pinned_client"
+  // Requests with the lowest `priority` first (servers 2.12+).
+  Prioritized = "prioritized"
+}
+
+type ConsumerConfig {
+  // "" for an ephemeral consumer the server names.
+  name: String
+  // Kept when no one reads from it (else removed after
+  // inactive_threshold_ms).
+  durable: Bool
+  description: String
+  // Where it starts.
+  deliver_policy: DeliverPolicy
+  opt_start_seq: Int
+  // RFC 3339.
+  opt_start_time: String
+  ack_policy: AckPolicy
+  // How long it waits for an ack before sending again.
+  ack_wait_ms: Int
+  // How many times a message is sent at most (-1: no limit).
+  max_deliver: Int
+  // Waits between sends of the same message, instead of ack_wait_ms.
+  backoff_ms: List[Int]
+  // Only messages on these subjects.
+  filter_subjects: List[String]
+  replay_policy: ReplayPolicy
+  rate_limit_bps: Int
+  // A percentage of acks reported as advisories, like "100%".
+  sample_freq: String
+  // Pull requests waiting at once.
+  max_waiting: Int
+  // Messages sent and not acknowledged yet (-1: no limit).
+  max_ack_pending: Int
+  // Only headers, with the data's size in Nats-Msg-Size.
+  headers_only: Bool
+  // Limits on each pull request.
+  max_batch: Int
+  max_expires_ms: Int
+  max_bytes: Int
+  inactive_threshold_ms: Int
+  replicas: Int
+  memory_storage: Bool
+  metadata: Map[String, String]
+  // Paused until this time (RFC 3339).
+  pause_until: String
+  // Pull requests name a group; the policy decides which gets messages.
+  priority_groups: List[String]
+  priority_policy: PriorityPolicy
+  priority_timeout_ms: Int
+  // Push consumers: the subject messages are sent to, and the queue group
+  // reading them.
+  deliver_subject: String
+  deliver_group: String
+  flow_control: Bool
+  idle_heartbeat_ms: Int
+}
+
+// A durable pull consumer: every message from the start, each acknowledged.
+fn consumer(name: String) -> ConsumerConfig {
+  ConsumerConfig(
+    name: name,
+    durable: true,
+    description: "",
+    deliver_policy: DeliverAll,
+    opt_start_seq: 0,
+    opt_start_time: "",
+    ack_policy: AckExplicit,
+    ack_wait_ms: 0,
+    max_deliver: 0,
+    backoff_ms: [],
+    filter_subjects: [],
+    replay_policy: ReplayInstant,
+    rate_limit_bps: 0,
+    sample_freq: "",
+    max_waiting: 0,
+    max_ack_pending: 0,
+    headers_only: false,
+    max_batch: 0,
+    max_expires_ms: 0,
+    max_bytes: 0,
+    inactive_threshold_ms: 0,
+    replicas: 0,
+    memory_storage: false,
+    metadata: {},
+    pause_until: "",
+    priority_groups: [],
+    priority_policy: NoPriority,
+    priority_timeout_ms: 0,
+    deliver_subject: "",
+    deliver_group: "",
+    flow_control: false,
+    idle_heartbeat_ms: 0,
+  )
+}
+
+// An ephemeral pull consumer: named by the server, gone 5 seconds after
+// the last read (unless inactive_threshold_ms says otherwise).
+fn ephemeral() -> ConsumerConfig {
+  var c = consumer("")
+  c.durable = false
+  c
+}
+
+fn consumer_json(stream: String, c: ConsumerConfig, action: String) -> String {
+  var cfg = obj()
+    .text("name", c.name)
+    .text("durable_name", if c.durable { c.name } else { "" })
+    .text("description", c.description)
+    .text("deliver_policy", c.deliver_policy.text())
+    .int("opt_start_seq", c.opt_start_seq)
+    .text("opt_start_time", c.opt_start_time)
+    .text("ack_policy", c.ack_policy.text())
+    .int("ack_wait", ns(c.ack_wait_ms))
+    .int("max_deliver", c.max_deliver)
+    .text("replay_policy", c.replay_policy.text())
+    .int("rate_limit_bps", c.rate_limit_bps)
+    .text("sample_freq", c.sample_freq)
+    .int("max_waiting", c.max_waiting)
+    .int("max_ack_pending", c.max_ack_pending)
+    .flag("headers_only", c.headers_only)
+    .int("max_batch", c.max_batch)
+    .int("max_expires", ns(c.max_expires_ms))
+    .int("max_bytes", c.max_bytes)
+    .int("inactive_threshold", ns(c.inactive_threshold_ms))
+    .int("num_replicas", c.replicas)
+    .flag("mem_storage", c.memory_storage)
+    .pairs("metadata", c.metadata)
+    .text("pause_until", c.pause_until)
+    .texts("priority_groups", c.priority_groups)
+    .text("priority_policy", c.priority_policy == NoPriority ? "" : c.priority_policy.text())
+    .int("priority_timeout", ns(c.priority_timeout_ms))
+    .text("deliver_subject", c.deliver_subject)
+    .text("deliver_group", c.deliver_group)
+    .flag("flow_control", c.flow_control)
+    .int("idle_heartbeat", ns(c.idle_heartbeat_ms))
+  var backoff: List[Int] = []
+  for b in c.backoff_ms {
+    backoff.push(ns(b))
+  }
+  cfg = cfg.ints("backoff", backoff)
+  // One filter goes in filter_subject: servers before 2.10 know only that.
+  if c.filter_subjects.len() == 1 {
+    cfg = cfg.text("filter_subject", c.filter_subjects[0])
+  } else {
+    cfg = cfg.texts("filter_subjects", c.filter_subjects)
+  }
+  obj().text("stream_name", stream).inner("config", cfg).text("action", action).done()
+}

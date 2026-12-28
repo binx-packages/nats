@@ -1,0 +1,279 @@
+/*
+  A connection, shared by every process: publishing, requests,
+  subscribing.
+*/
+
+import process
+import time
+import connection.addresses.{parse_url}
+import connection.events.{Event, Info, Stats, Status}
+import connection.failures.{wait_bool, wait_int}
+import connection.opening.{open}
+import connection.owner.{Cmd, DOWN, DRAINS, OVER, UP}
+import connection.tracing.{Tracer, answered, asked_of, trace_end, trace_start}
+import connection.wire.{pub_frame}
+import messages.messages.{Msg, nuid}
+import messages.subjects.{check_subject, check_token}
+import messages.subscriptions.{Item, Sub, deliver, watch_relay}
+
+/*
+  Connects to NATS. The address is one server or several, separated by
+  commas, then settings after `?`:
+
+    nats://localhost:4222
+    nats://ana:s3cret@nats1.montreal.example,nats://nats2.montreal.example?name=orders
+    tls://nats.montreal.example?cacertfile=ca.pem
+    nats://my-token@localhost
+
+  nats:// connects in plain text unless the server asks for TLS; tls://
+  always uses TLS (certificates always checked). The port is 4222 unless
+  given. ws:// and wss:// connect over WebSocket (through proxies and
+  load balancers that only let HTTP through), with the path given (/ when
+  none); their ports are 80 and 443 unless given. WebSocket addresses and
+  the others can't be mixed. A user and password, or a token, go before the host. Settings:
+
+    name                  shown in the server's monitoring
+    token                 a token to log in with
+    no_echo               true: don't receive what this connection publishes
+    verbose               true: the server acknowledges every message (+OK)
+    pedantic              true: the server checks every message strictly
+    ping_interval         ms between pings that check the connection (120000)
+    max_pings_out         pings without an answer before the connection is
+                          taken as lost (2)
+    connect_timeout       ms to connect to one server (2000)
+    timeout               ms flush and other calls wait for the server (10000)
+    reconnect             false: don't reconnect when the connection is lost (true)
+    max_reconnects        tries per server before giving up on it (60; -1: never)
+    reconnect_wait        ms between tries of the same server (2000)
+    reconnect_jitter      up to this many ms more, at random (100; 1000 with TLS)
+    reconnect_buffer      bytes of publishes kept while reconnecting (8388608; 0: none)
+    retry_on_failed_connect   true: keep trying if no server answers at first
+    no_randomize          true: try the servers in the order given
+    ignore_discovered     true: don't use the servers the cluster announces
+    drain_timeout         ms `drain` waits for subscriptions to finish (30000)
+    inbox_prefix          the start of reply subjects (_INBOX)
+    pending_msgs          a subscription's messages not yet read before it
+                          drops new ones (524288)
+    pending_bytes         the same, in bytes (67108864)
+    cacertfile            the certificate authorities to trust (TLS)
+    certfile, keyfile     a client certificate and its key (TLS)
+    tls_first             true: TLS before anything else (servers with
+                          handshake_first)
+*/
+fn connect(url: String) -> Conn! {
+  open(parse_url(url)?)
+}
+
+type Conn {
+  box: Channel[Cmd]
+  // What the first server said: checks before sending use it, and the
+  // connection's process checks again with the server it's on.
+  first: Info
+  inbox_prefix: String
+  timeout_ms: Int
+  tracer: Tracer?
+
+  // ------------------------------------------------ publishing
+
+  /*
+    Publishes `text` to `subject`. It's on its way when this returns
+    (written in batches); `flush` waits until the server has everything
+    sent before it. Invalid if the message is bigger than the server
+    takes (its max_payload, 1 MB by default).
+  */
+  fn publish(self, subject: String, text: String) -> ! {
+    self.publish_msg(Msg(subject, "", text.to_bytes(), {}, 0, "", none))
+  }
+
+  fn publish_bytes(self, subject: String, data: Bytes) -> ! {
+    self.publish_msg(Msg(subject, "", data, {}, 0, "", none))
+  }
+
+  // A message with headers or a reply subject.
+  fn publish_msg(self, m: Msg) -> ! {
+    check_subject(m.subject, false)?
+    if m.reply != "" {
+      check_subject(m.reply, false)?
+    }
+    let token = trace_start(self, "publish", m.subject)
+    let frame = pub_frame(m, self.first)?
+    let reply: Channel[Bool!] = channel()
+    self.box.send(owner.Pub(frame, m.data.len(), reply))
+    let _ = wait_bool(self, reply) catch e {
+      trace_end(self, token, e.message)
+      return e
+    }
+    trace_end(self, token, "")
+  }
+
+  // Waits until the server has received everything published before.
+  fn flush(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.box.send(owner.Flush(reply))
+    let _ = wait_bool(self, reply)?
+  }
+
+  // The time a round trip to the server takes, in ms.
+  fn rtt(self) -> Int! {
+    let started = time.now_ms()
+    self.flush()?
+    time.now_ms() - started
+  }
+
+  // ------------------------------------------------ requests
+
+  /*
+    Publishes a request and waits at most `ms` for the first answer.
+    Unavailable with the field `no_responders` at once when no one
+    listens on the subject; Unavailable with the field `timeout` when no
+    answer came in time.
+  */
+  fn request(self, subject: String, text: String, ms: Int) -> Msg! {
+    self.request_msg(Msg(subject, "", text.to_bytes(), {}, 0, "", none), ms)
+  }
+
+  fn request_bytes(self, subject: String, data: Bytes, ms: Int) -> Msg! {
+    self.request_msg(Msg(subject, "", data, {}, 0, "", none), ms)
+  }
+
+  fn request_msg(self, m: Msg, ms: Int) -> Msg! {
+    answered(self, asked_of(self, m, ms), m, ms)
+  }
+
+  // A subject no one else uses, for answers: "_INBOX." and 22 random characters.
+  fn new_inbox(self) -> String {
+    "{self.inbox_prefix}.{nuid()}"
+  }
+
+  // ------------------------------------------------ subscribing
+
+  // Messages on `subject` (`*` matches one token, `>` the rest).
+  fn subscribe(self, subject: String) -> Sub! {
+    self.queue_subscribe(subject, "")
+  }
+
+  /*
+    Messages on `subject`, shared with the other subscribers of the same
+    queue group: each message goes to one of them (workers sharing the
+    load).
+  */
+  fn queue_subscribe(self, subject: String, queue: String) -> Sub! {
+    check_subject(subject, true)?
+    if queue != "" {
+      check_token("queue group", queue)?
+    }
+    let inbox: Channel[Item] = channel()
+    let out: Channel[Msg] = channel(1)
+    let ended: Channel[String] = channel()
+    let reply: Channel[Int!] = channel()
+    let relay = spawn deliver(inbox, out, ended, self)
+    self.box.send(owner.Subscribe(subject, queue, inbox, reply))
+    let sid = wait_int(self, reply) catch e {
+      relay.stop()
+      return e
+    }
+    spawn watch_relay(relay, self.box, sid)
+    Sub(sid, subject, queue, out, ended, self)
+  }
+
+  // ------------------------------------------------ the connection itself
+
+  // Connection events: disconnected, reconnected, closed, servers
+  // discovered, lame duck mode, server errors, slow consumers.
+  fn events(self) -> Channel[Event] {
+    let out: Channel[Event] = channel()
+    self.box.send(owner.Listen(out))
+    out
+  }
+
+  // A copy whose calls wait at most `ms` for the server (0: as long as it takes).
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.timeout_ms = ms
+    c
+  }
+
+  // A copy that reports each operation to a tracer (see `Tracer`).
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  // What it's doing now.
+  fn status(self) -> Status {
+    let reply: Channel[Int] = channel()
+    self.box.send(owner.AskStatus(reply))
+    let state = reply.receive_within(5_000).value() ?? OVER
+    if state == UP {
+      events.Connected
+    } else if state == DOWN {
+      events.Reconnecting
+    } else if state == DRAINS {
+      events.Draining
+    } else {
+      events.Ended
+    }
+  }
+
+  fn is_connected(self) -> Bool {
+    self.status() == events.Connected
+  }
+
+  fn is_closed(self) -> Bool {
+    self.status() == events.Ended
+  }
+
+  fn stats(self) -> Stats {
+    let reply: Channel[Stats] = channel()
+    self.box.send(owner.Counts(reply))
+    reply.receive_within(5_000).value() ?? Stats(0, 0, 0, 0, 0)
+  }
+
+  // The server connected to now ("nats://host:port"), or "" while down.
+  fn connected_url(self) -> String {
+    let reply: Channel[String] = channel()
+    self.box.send(owner.Where(reply))
+    reply.receive_within(5_000).value() ?? ""
+  }
+
+  // The servers known: given, and announced by the cluster.
+  fn servers(self) -> List[String] {
+    let reply: Channel[List[String]] = channel()
+    self.box.send(owner.Known(reply))
+    reply.receive_within(5_000).value() ?? []
+  }
+
+  // What the server connected to says about itself (its INFO): after a
+  // reconnect, the new server's.
+  fn info(self) -> Info {
+    let reply: Channel[Info] = channel()
+    self.box.send(owner.About(reply))
+    reply.receive_within(5_000).value() ?? self.first
+  }
+
+  // The largest message the server takes, in bytes.
+  fn max_payload(self) -> Int {
+    self.info().max_payload
+  }
+
+  /*
+    Stops every subscription without losing a message: the server stops
+    sending, what it sent comes through, and the subscriptions end once
+    read. Then publishes still on their way are sent, and the connection
+    closes. Waits at most drain_timeout.
+  */
+  fn drain(self) -> ! {
+    let reply: Channel[Bool!] = channel()
+    self.box.send(owner.Drain(reply))
+    let _ = reply.receive() ?? true
+  }
+
+  // Closes the connection: what was published is sent first, then
+  // subscriptions end. Closing twice does nothing.
+  fn close(self) {
+    let reply: Channel[Bool!] = channel()
+    self.box.send(owner.Shut(reply))
+    let _ = reply.receive_within(10_000)
+  }
+}

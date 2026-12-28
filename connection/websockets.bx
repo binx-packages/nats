@@ -1,0 +1,244 @@
+/*
+  NATS over WebSocket: its frames, and opening it.
+*/
+
+import base64
+import crypto
+import net
+import time
+import tls
+import connection.addresses.{Server}
+import connection.links.{Link}
+
+// The connection under WebSocket's frames.
+enum Raw {
+  RawPlain(c: net.Conn)
+  RawSecure(c: tls.Conn)
+
+  fn send(self, data: Bytes, ms: Int) -> Bool! {
+    match self {
+      RawPlain(c) -> c.write_bytes_within(data, ms)
+      RawSecure(c) -> c.write_bytes_within(data, ms)
+    }
+  }
+
+  fn recv(self) -> Bytes? {
+    match self {
+      RawPlain(c) -> c.read_bytes()
+      RawSecure(c) -> c.read_bytes()
+    }
+  }
+
+  fn recv_within(self, ms: Int) -> Bytes?! {
+    match self {
+      RawPlain(c) -> c.read_bytes_within(ms)
+      RawSecure(c) -> c.read_bytes_within(ms)
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      RawPlain(c) -> c.close()
+      RawSecure(c) -> c.close()
+    }
+  }
+}
+
+/*
+  WebSocket's framing (RFC 6455), as a client: what's sent is masked, in
+  binary frames; what comes is read frame by frame. One process reads and
+  another writes, as for the other links, so a ping from the server is
+  answered with the next write (the connection writes at least every
+  ping interval).
+*/
+type Frames {
+  // Bytes read but not yet a whole frame: always one value inside.
+  held: Channel[Bytes]
+  // Pings to answer.
+  pongs: Channel[Bytes]
+
+  // `data` as frames, after the pongs owed.
+  fn outgoing(self, data: Bytes) -> Bytes {
+    var out = "".to_bytes()
+    while true {
+      match self.pongs.receive_within(0).value() {
+        some(p) -> out = out + frame(10, p)
+        none -> break
+      }
+    }
+    out + frame(2, data)
+  }
+
+  /*
+    The next data, within `ms` (-1: as long as it takes); none when the
+    server closed. Pings are kept to answer, pongs skipped.
+  */
+  fn next(self, raw: Raw, ms: Int) -> Bytes?! {
+    var buf = self.held.receive() ?? "".to_bytes()
+    let deadline = time.now_ms() + ms
+    while true {
+      match unframe(buf) {
+        some(f) -> {
+          buf = buf.slice(f.size, buf.len())
+          match f.opcode {
+            // Close: the connection ends.
+            8 -> {
+              self.held.send(buf)
+              return none
+            }
+            9 -> self.pongs.send(f.payload)
+            10 -> {}
+            _ -> {
+              // Data (continued, text or binary): NATS's bytes, as they come.
+              if f.payload.len() > 0 {
+                self.held.send(buf)
+                return f.payload
+              }
+            }
+          }
+          continue
+        }
+        none -> {}
+      }
+      let got = if ms < 0 { raw.recv() } else {
+        let left = deadline - time.now_ms()
+        raw.recv_within(if left > 0 { left } else { 0 }) catch e {
+          self.held.send(buf)
+          return e
+        }
+      }
+      match got {
+        some(more) -> buf = buf + more
+        none -> {
+          self.held.send(buf)
+          return none
+        }
+      }
+    }
+  }
+}
+
+type WebFrame {
+  opcode: Int
+  payload: Bytes
+  // Bytes it took, header included.
+  size: Int
+}
+
+// A whole frame at the start of `b`, or none while it's still coming.
+private fn unframe(b: Bytes) -> WebFrame? {
+  if b.len() < 2 {
+    return none
+  }
+  let opcode = b.byte(0) & 15
+  let masked = (b.byte(1) & 128) != 0
+  var len = b.byte(1) & 127
+  var at = 2
+  if len == 126 {
+    if b.len() < 4 {
+      return none
+    }
+    len = b.byte(2) << 8 | b.byte(3)
+    at = 4
+  } else if len == 127 {
+    if b.len() < 10 {
+      return none
+    }
+    // Lengths past 2^62 don't happen: the top bits are dropped.
+    len = b.int64_be(2) & 0x3FFF_FFFF_FFFF_FFFF
+    at = 10
+  }
+  var key = "".to_bytes()
+  if masked {
+    if b.len() < at + 4 {
+      return none
+    }
+    key = b.slice(at, at + 4)
+    at += 4
+  }
+  if b.len() - at < len {
+    return none
+  }
+  var payload = b.slice(at, at + len)
+  if masked {
+    payload = masked_with(key, payload)
+  }
+  WebFrame(opcode, payload, at + len)
+}
+
+// One frame from the client: final, masked with a random key.
+private fn frame(opcode: Int, data: Bytes) -> Bytes {
+  let n = data.len()
+  var head: List[Int] = [128 | opcode]
+  if n < 126 {
+    head.push(128 | n)
+  } else if n < 65_536 {
+    head.push(128 | 126)
+    head.push(n >> 8)
+    head.push(n & 255)
+  } else {
+    head.push(128 | 127)
+    var shift = 56
+    while shift >= 0 {
+      head.push((n >> shift) & 255)
+      shift -= 8
+    }
+  }
+  let key = crypto.random_bytes(4)
+  (Bytes.from_list(head) ?? "".to_bytes()) + key + masked_with(key, data)
+}
+
+private fn masked_with(key: Bytes, data: Bytes) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..data.len() {
+    out.push(data.byte(i) ^ key.byte(i % 4))
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+// How many ms are left until `deadline`: at least one, so a last try is made.
+fn ms_until(deadline: Int) -> Int {
+  let left = deadline - time.now_ms()
+  if left > 1 { left } else { 1 }
+}
+
+// The HTTP request that turns the connection into a WebSocket, and its answer.
+fn web_link(raw: Raw, s: Server, deadline: Int) -> Link! {
+  let key = base64.encode(crypto.random_bytes(16))
+  let host = if s.host.contains(":") { "[{s.host}]" } else { s.host }
+  let ask = "GET {s.path} HTTP/1.1\r\nHost: {host}:{s.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  // A server that went shows when reading its answer.
+  let _ = raw.send(ask.to_bytes(), ms_until(deadline)) ?? false
+  var buf = "".to_bytes()
+  while true {
+    let end = buf.find("\r\n\r\n".to_bytes()) ?? -1
+    if end >= 0 {
+      let head = (buf.slice(0, end).to_string() ?? "").lower()
+      let lines = head.split("\r\n")
+      if not lines[0].starts_with("http/1.1 101") {
+        return Unavailable("nats: no WebSocket at {s.path}: the server answered {lines[0].upper()}")
+      }
+      let want = base64.encode(crypto.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes())).lower()
+      var accepted = false
+      for l in lines {
+        if l.starts_with("sec-websocket-accept:") and l.slice(21, l.len()).trim() == want {
+          accepted = true
+        }
+      }
+      if not accepted {
+        return Failed("nats: the server's WebSocket answer has the wrong Sec-WebSocket-Accept")
+      }
+      let held: Channel[Bytes] = channel(1)
+      held.send(buf.slice(end + 4, buf.len()))
+      return links.Web(raw, Frames(held, channel()))
+    }
+    let left = deadline - time.now_ms()
+    let got = raw.recv_within(if left > 0 { left } else { 0 }) catch e {
+      return Unavailable("nats: the server didn't answer in time while connecting", {"timeout": "yes"})
+    }
+    match got {
+      some(more) -> buf = buf + more
+      none -> return Unavailable("nats: the server closed the connection while connecting")
+    }
+  }
+}

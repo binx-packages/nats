@@ -1,0 +1,244 @@
+/*
+  A stream's settings, and how the server writes them.
+*/
+
+import jetstream.api.{Obj, obj}
+
+// Where a stream's copies live in a cluster.
+type Placement {
+  cluster: String
+  tags: List[String]
+}
+
+// Another stream this one copies from (a mirror or a source).
+type StreamSource {
+  name: String
+  // Start at this sequence, or at this time (RFC 3339); 0 and "": the start.
+  start_seq: Int
+  start_time: String
+  // Only subjects that match (sources).
+  filter_subject: String
+  // A stream in another domain or account: its API prefix and the subject
+  // its messages are delivered to.
+  external_api: String
+  external_deliver: String
+}
+
+// Republishes each stored message on another subject.
+type Republish {
+  src: String
+  dest: String
+  headers_only: Bool
+}
+
+// Rewrites subjects as messages are stored.
+type SubjectTransform {
+  src: String
+  dest: String
+}
+
+// How long a stream keeps its messages.
+enum Retention {
+  // Until a limit (`max_msgs`, `max_age_ms`...) removes them.
+  Limits = "limits"
+  // Until every consumer has them.
+  Interest = "interest"
+  // Until one consumer acknowledges them.
+  WorkQueue = "workqueue"
+}
+
+// What a stream at a limit does with one more message.
+enum Discard {
+  // Its oldest message goes.
+  DiscardOld = "old"
+  // The new one is refused.
+  DiscardNew = "new"
+}
+
+// Where the server keeps messages.
+enum Storage {
+  File = "file"
+  // Faster, and gone when every server that has them stops.
+  Memory = "memory"
+}
+
+enum Compression {
+  NoCompression = "none"
+  S2 = "s2"
+}
+
+type StreamConfig {
+  name: String
+  description: String
+  subjects: List[String]
+  retention: Retention
+  // -1: no limit.
+  max_consumers: Int
+  max_msgs: Int
+  max_bytes: Int
+  // 0: forever.
+  max_age_ms: Int
+  max_msgs_per_subject: Int
+  max_msg_size: Int
+  discard: Discard
+  discard_new_per_subject: Bool
+  storage: Storage
+  replicas: Int
+  // Publishing gets no acknowledgement.
+  no_ack: Bool
+  // Messages with the same Nats-Msg-Id within this time are stored once.
+  duplicate_window_ms: Int
+  placement: Placement
+  mirror: StreamSource?
+  sources: List[StreamSource]
+  // No more changes, ever: no new messages, no deletes.
+  sealed: Bool
+  deny_delete: Bool
+  deny_purge: Bool
+  // A message with the header Nats-Rollup replaces what came before it.
+  allow_rollup: Bool
+  // Any server with a copy may answer direct reads, not only the leader.
+  allow_direct: Bool
+  mirror_direct: Bool
+  compression: Compression
+  first_seq: Int
+  republish: Republish?
+  subject_transform: SubjectTransform?
+  // Defaults for the stream's consumers.
+  consumer_inactive_threshold_ms: Int
+  consumer_max_ack_pending: Int
+  metadata: Map[String, String]
+  // Messages may carry their own time to live (header Nats-TTL).
+  allow_msg_ttl: Bool
+  // A marker is left when the last message of a subject goes because of
+  // its age: kept this long.
+  subject_delete_marker_ttl_ms: Int
+  // Batches stored all or nothing (header Nats-Batch-Id).
+  allow_atomic: Bool
+  // Counters: the header Nats-Incr adds to the subject's total.
+  allow_msg_counter: Bool
+  // Messages published to run later (header Nats-Schedule).
+  allow_msg_schedules: Bool
+}
+
+// A stream's settings, with the server's defaults: keeps messages until a
+// limit, on disk, one copy, no limits.
+fn stream(name: String, subjects: List[String]) -> StreamConfig {
+  StreamConfig(
+    name: name,
+    description: "",
+    subjects: subjects,
+    retention: Limits,
+    max_consumers: -1,
+    max_msgs: -1,
+    max_bytes: -1,
+    max_age_ms: 0,
+    max_msgs_per_subject: -1,
+    max_msg_size: -1,
+    discard: DiscardOld,
+    discard_new_per_subject: false,
+    storage: File,
+    replicas: 1,
+    no_ack: false,
+    duplicate_window_ms: 0,
+    placement: Placement("", []),
+    mirror: none,
+    sources: [],
+    sealed: false,
+    deny_delete: false,
+    deny_purge: false,
+    allow_rollup: false,
+    allow_direct: false,
+    mirror_direct: false,
+    compression: NoCompression,
+    first_seq: 0,
+    republish: none,
+    subject_transform: none,
+    consumer_inactive_threshold_ms: 0,
+    consumer_max_ack_pending: 0,
+    metadata: {},
+    allow_msg_ttl: false,
+    subject_delete_marker_ttl_ms: 0,
+    allow_atomic: false,
+    allow_msg_counter: false,
+    allow_msg_schedules: false,
+  )
+}
+
+// A source to copy from: the whole stream, from its start.
+fn source(name: String) -> StreamSource {
+  StreamSource(name, 0, "", "", "", "")
+}
+
+fn ns(ms: Int) -> Int {
+  ms * 1_000_000
+}
+
+fn ms_of(ns: Int) -> Int {
+  ns / 1_000_000
+}
+
+private fn source_json(s: StreamSource) -> Obj {
+  obj()
+    .text("name", s.name)
+    .int("opt_start_seq", s.start_seq)
+    .text("opt_start_time", s.start_time)
+    .text("filter_subject", s.filter_subject)
+    .inner("external", obj().text("api", s.external_api).text("deliver", s.external_deliver))
+}
+
+fn stream_json(c: StreamConfig) -> String {
+  var sources: List[String] = []
+  for s in c.sources {
+    sources.push(source_json(s).done())
+  }
+  var o = obj()
+    .text("name", c.name)
+    .text("description", c.description)
+    .texts("subjects", c.subjects)
+    .text("retention", c.retention.text())
+    .int("max_consumers", c.max_consumers)
+    .int("max_msgs", c.max_msgs)
+    .int("max_bytes", c.max_bytes)
+    .raw("max_age", "{ns(c.max_age_ms)}")
+    .int("max_msgs_per_subject", c.max_msgs_per_subject)
+    .int("max_msg_size", c.max_msg_size)
+    .text("discard", c.discard.text())
+    .flag("discard_new_per_subject", c.discard_new_per_subject)
+    .text("storage", c.storage.text())
+    .raw("num_replicas", "{c.replicas}")
+    .flag("no_ack", c.no_ack)
+    .int("duplicate_window", ns(c.duplicate_window_ms))
+    .inner("placement", obj().text("cluster", c.placement.cluster).texts("tags", c.placement.tags))
+    .flag("sealed", c.sealed)
+    .flag("deny_delete", c.deny_delete)
+    .flag("deny_purge", c.deny_purge)
+    .flag("allow_rollup_hdrs", c.allow_rollup)
+    .flag("allow_direct", c.allow_direct)
+    .flag("mirror_direct", c.mirror_direct)
+    .text("compression", c.compression == S2 ? "s2" : "")
+    .int("first_seq", c.first_seq)
+    .inner("consumer_limits", obj().int("inactive_threshold", ns(c.consumer_inactive_threshold_ms)).int("max_ack_pending", c.consumer_max_ack_pending))
+    .pairs("metadata", c.metadata)
+    .flag("allow_msg_ttl", c.allow_msg_ttl)
+    .int("subject_delete_marker_ttl", ns(c.subject_delete_marker_ttl_ms))
+    .flag("allow_atomic", c.allow_atomic)
+    .flag("allow_msg_counter", c.allow_msg_counter)
+    .flag("allow_msg_schedules", c.allow_msg_schedules)
+  if sources.len() > 0 {
+    o = o.raw("sources", "[" + sources.join(",") + "]")
+  }
+  match c.mirror {
+    some(m) -> o = o.inner("mirror", source_json(m))
+    none -> {}
+  }
+  match c.republish {
+    some(r) -> o = o.inner("republish", obj().text("src", r.src).text("dest", r.dest).flag("headers_only", r.headers_only))
+    none -> {}
+  }
+  match c.subject_transform {
+    some(t) -> o = o.inner("subject_transform", obj().text("src", t.src).text("dest", t.dest))
+    none -> {}
+  }
+  o.done()
+}

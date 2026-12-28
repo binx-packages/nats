@@ -1,0 +1,168 @@
+/*
+  JetStream's API: questions and answers as JSON, and its failures.
+*/
+
+import json
+import connection.addresses.{visible}
+import connection.failures.{as_error}
+import jetstream.contexts.{JetStream}
+import messages.subjects.{visible_subject}
+
+// A JSON object written field by field. A setting left at its default
+// isn't sent, so the server applies its own default.
+type Obj {
+  parts: List[String]
+
+  fn text(self, key: String, value: String) -> Obj {
+    if value == "" {
+      return self
+    }
+    self.raw(key, json.encode(value))
+  }
+
+  fn int(self, key: String, value: Int) -> Obj {
+    if value == 0 {
+      return self
+    }
+    self.raw(key, "{value}")
+  }
+
+  fn flag(self, key: String, value: Bool) -> Obj {
+    if not value {
+      return self
+    }
+    self.raw(key, "true")
+  }
+
+  fn texts(self, key: String, values: List[String]) -> Obj {
+    if values.len() == 0 {
+      return self
+    }
+    self.raw(key, json.encode(values))
+  }
+
+  fn ints(self, key: String, values: List[Int]) -> Obj {
+    if values.len() == 0 {
+      return self
+    }
+    self.raw(key, json.encode(values))
+  }
+
+  fn pairs(self, key: String, values: Map[String, String]) -> Obj {
+    if values.len() == 0 {
+      return self
+    }
+    self.raw(key, json.encode(values))
+  }
+
+  fn inner(self, key: String, o: Obj) -> Obj {
+    if o.parts.len() == 0 {
+      return self
+    }
+    self.raw(key, o.done())
+  }
+
+  fn raw(self, key: String, value: String) -> Obj {
+    var parts = self.parts
+    parts.push("{json.encode(key)}:{value}")
+    Obj(parts)
+  }
+
+  fn done(self) -> String {
+    "\{" + self.parts.join(",") + "}"
+  }
+}
+
+fn obj() -> Obj {
+  Obj([])
+}
+
+type ApiErr {
+  code: Int
+  err_code: Int?
+  description: String?
+}
+
+type ApiReply {
+  error: ApiErr?
+}
+
+// Sends one API request; its answer's JSON, or the failure it describes.
+fn api(js: JetStream, what: String, body: String) -> String! {
+  let m = js.conn.request("{js.prefix}.{what}", body, js.timeout_ms) catch e {
+    if (e.fields["no_responders"] ?? "") == "yes" {
+      return as_error("Unavailable", "nats: JetStream isn't enabled for this account, or no server answers", {"no_responders": "yes"})
+    }
+    return e
+  }
+  let text = m.text()
+  let reply: ApiReply? = json.decode(text)
+  match reply {
+    some(r) -> match r.error {
+      some(err) -> return api_error(err)
+      none -> text
+    }
+    none -> return Failed("nats: JetStream answered something that isn't JSON: {visible(first_chars(text, 200))}")
+  }
+}
+
+// What the server's error means: its kind, and its codes as fields.
+fn api_error(e: ApiErr) -> Error {
+  let code = e.err_code ?? 0
+  let text = e.description ?? "error {e.code}"
+  let fields = {"code": "{e.code}", "err_code": "{code}"}
+  let message = "nats: JetStream: {text}"
+  // Already there, or not the sequence it should follow.
+  let conflicts = [10058, 10013, 10148, 10060, 10070, 10071, 10164]
+  // 10149: the consumer to update doesn't exist.
+  if e.code == 404 or code == 10149 {
+    return as_error("NotFound", message, fields)
+  }
+  if e.code == 409 or contains_int(conflicts, code) {
+    return as_error("Conflict", message, fields)
+  }
+  if e.code == 503 {
+    return as_error("Unavailable", message, fields)
+  }
+  if e.code == 401 or e.code == 403 {
+    return as_error("Forbidden", message, fields)
+  }
+  if e.code == 400 {
+    return as_error("Invalid", message, fields)
+  }
+  as_error("Failed", message, fields)
+}
+
+fn first_chars(text: String, n: Int) -> String {
+  if text.len() <= n { text } else { text.slice(0, n) }
+}
+
+fn is_not_found(e: Error) -> Bool {
+  match e.kind {
+    NotFound -> true
+    _ -> false
+  }
+}
+
+private fn contains_int(xs: List[Int], x: Int) -> Bool {
+  for v in xs {
+    if v == x {
+      return true
+    }
+  }
+  false
+}
+
+// Stream and consumer names go into subjects: no dots, spaces or wildcards.
+fn check_name(what: String, name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: a {what} needs a name")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    // . * > space, and control characters
+    if b == 46 or b == 42 or b == 62 or b <= 32 or b == 127 or b == 47 or b == 92 {
+      return Invalid("nats: a {what} name can't contain dots, spaces, slashes or wildcards: {visible_subject(name)}")
+    }
+  }
+}

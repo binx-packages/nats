@@ -1,0 +1,88 @@
+/*
+  The account: its limits, and what it uses.
+*/
+
+import json
+import jetstream.api.{api}
+import jetstream.contexts.{JetStream}
+
+type AccountLimits {
+  // -1: no limit.
+  max_memory: Int
+  max_storage: Int
+  max_streams: Int
+  max_consumers: Int
+  max_ack_pending: Int
+  memory_max_stream_bytes: Int
+  storage_max_stream_bytes: Int
+  max_bytes_required: Bool
+}
+
+type AccountInfo {
+  // Bytes used.
+  memory: Int
+  storage: Int
+  reserved_memory: Int
+  reserved_storage: Int
+  streams: Int
+  consumers: Int
+  domain: String
+  // API requests answered, and how many were errors.
+  api_total: Int
+  api_errors: Int
+  limits: AccountLimits
+}
+
+type WireLimitsInfo {
+  max_memory: Int?
+  max_storage: Int?
+  max_streams: Int?
+  max_consumers: Int?
+  max_ack_pending: Int?
+  memory_max_stream_bytes: Int?
+  storage_max_stream_bytes: Int?
+  max_bytes_required: Bool?
+}
+
+type WireApiStats {
+  total: Int?
+  errors: Int?
+}
+
+type WireAccountInfo {
+  memory: Int?
+  storage: Int?
+  // Floats: NATS 2.10 can send -2 as an unsigned number (18446744073709551614).
+  reserved_memory: Float?
+  reserved_storage: Float?
+  streams: Int?
+  consumers: Int?
+  domain: String?
+  api: WireApiStats?
+  limits: WireLimitsInfo?
+}
+
+extend JetStream {
+  // What the account uses and may use.
+  fn account_info(self) -> AccountInfo! {
+    let w: WireAccountInfo? = json.decode(api(self, "INFO", "")?)
+    let a = match w {
+      some(v) -> v
+      none -> return Failed("nats: JetStream sent account information this client can't read")
+    }
+    let l = a.limits ?? WireLimitsInfo(none, none, none, none, none, none, none, none)
+    let stats = a.api ?? WireApiStats(none, none)
+    AccountInfo(
+      memory: a.memory ?? 0,
+      storage: a.storage ?? 0,
+      reserved_memory: (a.reserved_memory ?? 0.0).to_int() ?? 0,
+      reserved_storage: (a.reserved_storage ?? 0.0).to_int() ?? 0,
+      streams: a.streams ?? 0,
+      consumers: a.consumers ?? 0,
+      domain: a.domain ?? "",
+      api_total: stats.total ?? 0,
+      api_errors: stats.errors ?? 0,
+      limits: AccountLimits(l.max_memory ?? -1, l.max_storage ?? -1, l.max_streams ?? -1, l.max_consumers ?? -1, l.max_ack_pending ?? -1, l.memory_max_stream_bytes ?? -1, l.storage_max_stream_bytes ?? -1, l.max_bytes_required ?? false),
+    )
+  }
+}

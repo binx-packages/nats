@@ -1,0 +1,378 @@
+/*
+  The process that owns the socket: what it's asked and what it hears,
+  writing, keepalive, draining and closing.
+*/
+
+import process
+import time
+import connection.addresses.{Config, Server}
+import connection.events.{Event, Info, Stats}
+import connection.failures.{closed_error}
+import connection.links.{Link}
+import connection.opening.{Linked}
+import connection.reconnecting.{server_url}
+import connection.wire.{Frame, read_frames}
+import messages.messages.{Msg}
+import messages.subscriptions.{Item, Pending}
+import connection.{asked, heard}
+
+enum Cmd {
+  // From the reader: a frame, or the end of the connection.
+  Got(f: In, gen: Int)
+  Lost(why: String, gen: Int)
+  // Time to ping the server (keepalive), or to give up draining.
+  Tick(gen: Int)
+  // From the program.
+  Pub(frame: Frame, size: Int, reply: Channel[Bool!])
+  Flush(reply: Channel[Bool!])
+  Ask(m: Msg, reply: Channel[Msg!], sent: Channel[String!])
+  Forget(id: String)
+  Subscribe(subject: String, queue: String, inbox: Channel[Item], reply: Channel[Int!])
+  Unsub(sid: Int, max: Int, reply: Channel[Bool!])
+  DrainSub(sid: Int, reply: Channel[Bool!])
+  SetLimits(sid: Int, msgs: Int, bytes: Int, reply: Channel[Bool!])
+  Waiting(sid: Int, reply: Channel[Pending])
+  Taken(sid: Int, size: Int)
+  Gone(sid: Int)
+  Listen(out: Channel[Event])
+  AskStatus(reply: Channel[Int])
+  About(reply: Channel[Info])
+  Counts(reply: Channel[Stats])
+  Where(reply: Channel[String])
+  Known(reply: Channel[List[String]])
+  Drain(reply: Channel[Bool!])
+  Shut(reply: Channel[Bool!])
+}
+
+// What the reader read.
+enum In {
+  M(subject: String, sid: Int, reply: String, head: Bytes, data: Bytes)
+  Hello(info: Info, text: String)
+  Ping
+  Pong
+  Ok
+  Err(text: String)
+}
+
+// A subscription, kept by the connection's process.
+type SubState {
+  subject: String
+  queue: String
+  inbox: Channel[Item]
+  // Ends after this many messages in all (0: never).
+  max: Int
+  delivered: Int
+  pending_msgs: Int
+  pending_bytes: Int
+  limit_msgs: Int
+  limit_bytes: Int
+  dropped: Int
+  slow: Bool
+  // Draining: who waits for its end.
+  draining: List[Channel[Bool!]]
+  // The connection is draining it: ended, its messages still being read.
+  closing: Bool
+}
+
+// A ping on its way: a flush waits for its pong, or none (keepalive).
+type PingWait {
+  reply: Channel[Bool!]?
+  // Drains wait for this pong before ending their subscriptions.
+  drain_sids: List[Int]
+}
+
+// What a connection is doing, as numbers: its process looks at it for every
+// message (`Status` is what a program sees).
+let UP = 0
+let DOWN = 1
+let DRAINS = 2
+let OVER = 3
+
+// The process that owns a connection.
+type Owner {
+  box: Channel[Cmd]
+  cfg: Config
+  link: Link
+  info: Info
+  server: Server
+  servers: List[Server]
+  gen: Int
+  reader: Process
+  ticker: Process?
+  // UP, DOWN, DRAINS or OVER.
+  state: Int
+  why: String
+  out: List[Bytes]
+  out_size: Int
+  // Publishes kept while reconnecting.
+  held: List[Bytes]
+  held_size: Int
+  pings: List[PingWait]
+  pings_out: Int
+  subs: Map[Int, SubState]
+  next_sid: Int
+  // Requests: one subscription for every answer (prefix.*), and who
+  // waits for each.
+  resp_sid: Int
+  resp_prefix: String
+  answers: Map[String, Channel[Msg!]]
+  listeners: List[Channel[Event]]
+  stats: Stats
+  shutting: List[Channel[Bool!]]
+  drainers: List[Channel[Bool!]]
+  drain_by: Int
+
+  var fn handle(self, cmd: Cmd) {
+    match cmd {
+      Got(f, gen) -> {
+        if gen == self.gen and self.state != OVER {
+          self.got(f)
+        }
+      }
+      Lost(why, gen) -> {
+        if gen == self.gen and self.state != OVER and self.state != DOWN {
+          self.lost(why)
+        }
+      }
+      Tick(gen) -> self.tick(gen)
+      Pub(frame, size, reply) -> self.publish(frame, size, reply)
+      Flush(reply) -> self.flush(reply)
+      Ask(m, reply, sent) -> self.ask(m, reply, sent)
+      Forget(id) -> self.answers.remove(id)
+      Subscribe(subject, queue, inbox, reply) -> self.subscribe(subject, queue, inbox, reply)
+      Unsub(sid, max, reply) -> self.unsub(sid, max, reply)
+      DrainSub(sid, reply) -> self.drain_sub(sid, reply)
+      SetLimits(sid, msgs, bytes, reply) -> self.limits(sid, msgs, bytes, reply)
+      Waiting(sid, reply) -> {
+        match self.subs[sid] {
+          some(s) -> reply.send(Pending(s.pending_msgs, s.pending_bytes, s.dropped))
+          none -> reply.send(Pending(0, 0, 0))
+        }
+      }
+      Taken(sid, size) -> self.taken(sid, size)
+      Gone(sid) -> self.gone(sid)
+      Listen(out) -> {
+        if self.state == OVER {
+          out.send(events.Closed(self.why))
+          out.close()
+          return
+        }
+        self.listeners.push(out)
+      }
+      AskStatus(reply) -> reply.send(self.state)
+      About(reply) -> reply.send(self.info)
+      Counts(reply) -> reply.send(self.stats)
+      Where(reply) -> reply.send(if self.state == UP or self.state == DRAINS { server_url(self.server) } else { "" })
+      Known(reply) -> {
+        var urls: List[String] = []
+        for s in self.servers {
+          urls.push(server_url(s))
+        }
+        reply.send(urls)
+      }
+      Drain(reply) -> self.drain(reply)
+      Shut(reply) -> self.shut(reply)
+    }
+  }
+
+  // ------------------------------------------------ writing
+
+  // Queued, and written when the process has nothing else to do.
+  var fn write(self, data: Bytes) {
+    if self.state == DOWN {
+      return
+    }
+    self.out.push(data)
+    self.out_size += data.len()
+    if self.out_size >= 65_536 {
+      self.write_out()
+    }
+  }
+
+  var fn write_out(self) {
+    if self.out.len() == 0 or self.state == OVER or self.state == DOWN {
+      return
+    }
+    let data = join_all(self.out)
+    self.out = []
+    self.out_size = 0
+    // A write that fails means the connection broke: the reader finds
+    // out too, and says so. A server that takes nothing for as long as the
+    // pings may go unanswered is as lost.
+    let _ = self.link.send(data, self.cfg.ping_interval * self.cfg.max_pings_out)
+  }
+
+  // ------------------------------------------------ keepalive
+
+  var fn tick(self, gen: Int) {
+    if self.state == DRAINS and self.drain_by > 0 and time.now_ms() >= self.drain_by {
+      self.finish("closed")
+      return
+    }
+    if gen != self.gen or self.state != UP and self.state != DRAINS {
+      return
+    }
+    if self.pings_out >= self.cfg.max_pings_out {
+      self.lost("stale connection: {self.pings_out} pings without an answer")
+      return
+    }
+    self.pings_out += 1
+    self.pings.push(PingWait(none, []))
+    self.write("PING\r\n".to_bytes())
+  }
+
+  // ------------------------------------------------ draining and closing
+
+  var fn drain(self, reply: Channel[Bool!]) {
+    if self.state == OVER {
+      reply.send(true)
+      return
+    }
+    self.drainers.push(reply)
+    if self.state == DRAINS {
+      return
+    }
+    self.state = DRAINS
+    self.drain_by = time.now_ms() + self.cfg.drain_timeout
+    spawn tick_once(self.box, self.cfg.drain_timeout, self.gen)
+    var sids: List[Int] = []
+    for sid in self.subs.keys() {
+      self.write("UNSUB {sid}\r\n".to_bytes())
+      sids.push(sid)
+    }
+    self.pings.push(PingWait(none, sids))
+    self.write("PING\r\n".to_bytes())
+    self.check_drained()
+  }
+
+  // Draining ends when every subscription has, and its messages were read.
+  var fn check_drained(self) {
+    if self.state != DRAINS or self.subs.len() > 0 {
+      return
+    }
+    // The pong for the drain's ping came (no ping waits for subscriptions).
+    for p in self.pings {
+      if p.drain_sids.len() > 0 {
+        return
+      }
+    }
+    self.finish("closed")
+  }
+
+  var fn shut(self, reply: Channel[Bool!]) {
+    self.finish("closed")
+    reply.send(true)
+  }
+
+  // The connection ended: what was published goes first.
+  var fn finish(self, why: String) {
+    if self.state == OVER {
+      return
+    }
+    if self.state == UP or self.state == DRAINS {
+      self.write_out()
+    }
+    self.state = OVER
+    if self.why == "" {
+      self.why = why
+    }
+    let e = closed_error(self.why)
+    for sid in self.subs.keys() {
+      self.end_sub(sid, self.why)
+    }
+    for p in self.pings {
+      match p.reply {
+        some(r) -> r.send(e)
+        none -> {}
+      }
+    }
+    self.pings = []
+    for id in self.answers.keys() {
+      match self.answers[id] {
+        some(r) -> r.send(e)
+        none -> {}
+      }
+    }
+    self.answers = {}
+    for r in self.drainers {
+      r.send(true)
+    }
+    self.drainers = []
+    self.notify(events.Closed(self.why))
+    for l in self.listeners {
+      l.close()
+    }
+    self.listeners = []
+    match self.ticker {
+      some(t) -> t.stop()
+      none -> {}
+    }
+    self.reader.stop()
+    self.link.shut()
+  }
+}
+
+fn sub_line(subject: String, queue: String, sid: Int) -> Bytes {
+  if queue == "" {
+    return "SUB {subject} {sid}\r\n".to_bytes()
+  }
+  "SUB {subject} {queue} {sid}\r\n".to_bytes()
+}
+
+// Never called with nothing to join.
+fn join_all(parts: List[Bytes]) -> Bytes {
+  var level = parts
+  while level.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < level.len() {
+      next.push(level[i] + level[i + 1])
+      i += 2
+    }
+    if i < level.len() {
+      next.push(level[i])
+    }
+    level = next
+  }
+  level[0]
+}
+
+fn tick(box: Channel[Cmd], ms: Int, gen: Int) {
+  while true {
+    time.sleep(ms)
+    box.send(Tick(gen))
+  }
+}
+
+private fn tick_once(box: Channel[Cmd], ms: Int, gen: Int) {
+  time.sleep(ms)
+  box.send(Tick(gen))
+}
+
+// The process that owns the connection: it handles everything asked,
+// and writes what's queued whenever nothing else waits.
+fn run(box: Channel[Cmd], cfg: Config, servers: List[Server], l: Linked, s: Server) {
+  let reader = spawn read_frames(l.link, box, l.rest, l.info.max_payload, 0)
+  var o = Owner(box, cfg, l.link, l.info, s, servers, 0, reader, none, UP, "", [], 0, [], 0, [], 0, {}, 1, 0, "", {}, [], Stats(0, 0, 0, 0, 0), [], [], 0)
+  if cfg.use_discovered {
+    o.discover(l.info)
+  }
+  o.ticker = spawn tick(box, cfg.ping_interval, 0)
+  for cmd in box {
+    o.handle(cmd)
+    // More already waiting: handle it before writing, to write in batches.
+    while o.state != OVER {
+      match box.receive_within(0).value() {
+        some(next) -> o.handle(next)
+        none -> break
+      }
+    }
+    o.write_out()
+    if o.state == OVER {
+      // Answer what still comes, so nobody waits for nothing.
+      for late in box {
+        o.handle(late)
+      }
+    }
+  }
+}

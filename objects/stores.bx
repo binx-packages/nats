@@ -1,0 +1,341 @@
+/*
+  Object stores: made and found; objects put, read, linked and deleted.
+*/
+
+import fs
+import time
+import connection.owner.{join_all}
+import jetstream.contexts.{JetStream}
+import jetstream.publishing.{PubAckFuture, publish_later}
+import jetstream.stream_settings.{Storage}
+import jetstream.streams.{StreamInfo}
+import keyvalue.bucket_settings.{check_bucket}
+import keyvalue.buckets.{KeyValue}
+import keyvalue.key_watching.{KvWatchOptions, watch_options}
+import messages.messages.{msg, msg_bytes}
+import objects.information.{ObjectInfo, ObjectLink, ObjectMeta, check_object_name, digest_of, object, object_info_of, object_json, url_base64}
+import objects.object_watching.{ObjectWatcher, read_subject}
+import objects.store_settings.{ObjectStoreConfig, object_stream}
+import jetstream.{consumer_settings}
+
+type ObjectStoreStatus {
+  bucket: String
+  description: String
+  ttl_ms: Int
+  storage: Storage
+  replicas: Int
+  sealed: Bool
+  // Bytes stored.
+  size: Int
+  compressed: Bool
+  metadata: Map[String, String]
+}
+
+type ObjectStore {
+  js: JetStream
+  bucket: String
+  stream: String
+
+  private fn meta_subject(self, name: String) -> String {
+    "$O.{self.bucket}.M.{url_base64(name.to_bytes())}"
+  }
+
+  private fn chunk_subject(self, nuid: String) -> String {
+    "$O.{self.bucket}.C.{nuid}"
+  }
+
+  fn put_string(self, name: String, text: String) -> ObjectInfo! {
+    self.put(object(name), text.to_bytes())
+  }
+
+  fn put_bytes(self, name: String, data: Bytes) -> ObjectInfo! {
+    self.put(object(name), data)
+  }
+
+  // Stores the file at `path` under `name`.
+  fn put_file(self, name: String, path: String) -> ObjectInfo! {
+    self.put(object(name), fs.read_bytes(path)?)
+  }
+
+  // Stores an object, replacing the one with the same name.
+  fn put(self, meta: ObjectMeta, data: Bytes) -> ObjectInfo! {
+    check_object_name(meta.name)?
+    if meta.chunk_size < 0 {
+      return Invalid("nats: a chunk size can't be negative, got {meta.chunk_size}")
+    }
+    let before = self.info_any(meta.name) catch NotFound {
+      none
+    }
+    let size = if meta.chunk_size == 0 { 128 * 1024 } else { meta.chunk_size }
+    let nuid = messages.nuid()
+    let subject = self.chunk_subject(nuid)
+    // The chunks, sent all at once, then their acknowledgements. None is sent
+    // a second time by itself: it would be stored after the ones behind it.
+    var waiting: List[PubAckFuture] = []
+    var at = 0
+    while at < data.len() {
+      let end = if at + size > data.len() { data.len() } else { at + size }
+      waiting.push(publish_later(self.js, msg_bytes(subject, data.slice(at, end)), 0))
+      at = end
+    }
+    for w in waiting {
+      let _a = w.wait() catch e {
+        let _n = self.js.purge(self.stream, subject, 0, 0) catch e2 { 0 }
+        return e
+      }
+    }
+    let info = ObjectInfo(meta.name, meta.description, meta.headers, meta.metadata, self.bucket, nuid, data.len(), time.now().iso(), waiting.len(), digest_of(data), false, none, meta.chunk_size)
+    self.write_meta(info) catch e {
+      let _n = self.js.purge(self.stream, subject, 0, 0) catch e2 { 0 }
+      return e
+    }
+    // The old version's chunks.
+    match before {
+      some(old) -> if not old.deleted and old.nuid != "" {
+        let _n = self.js.purge(self.stream, self.chunk_subject(old.nuid), 0, 0)?
+      }
+      none -> {}
+    }
+    info
+  }
+
+  // The description replaces the previous one (Nats-Rollup).
+  private fn write_meta(self, info: ObjectInfo) -> ! {
+    let m = msg(self.meta_subject(info.name), object_json(info)).with_rollup(messages.RollupSubject)
+    let _a = self.js.publish_msg(m)?
+  }
+
+  // An object's data, checked against its size and SHA-256. A link is
+  // followed.
+  fn get(self, name: String) -> Bytes! {
+    let info = self.get_info(name)?
+    match info.link {
+      some(l) -> {
+        if l.name == "" {
+          return Invalid("nats: {name} links to a whole bucket ({l.bucket}), not an object")
+        }
+        let other = self.js.object_store(l.bucket)?
+        return other.get(l.name)
+      }
+      none -> {}
+    }
+    if info.size == 0 {
+      return "".to_bytes()
+    }
+    let msgs = read_subject(self.js, self.stream, [self.chunk_subject(info.nuid)], consumer_settings.DeliverAll, false)?
+    if msgs.len() == 0 {
+      return Failed("nats: object {name}'s data is missing", {"name": name})
+    }
+    var parts: List[Bytes] = []
+    for m in msgs {
+      parts.push(m.data)
+    }
+    let data = join_all(parts)
+    if data.len() != info.size or msgs.len() != info.chunks {
+      return Failed("nats: object {name} has {data.len()} bytes in {msgs.len()} chunks, its description says {info.size} in {info.chunks}", {"name": name})
+    }
+    if digest_of(data) != info.digest {
+      return Failed("nats: object {name}'s data doesn't match its SHA-256", {"name": name})
+    }
+    data
+  }
+
+  fn get_string(self, name: String) -> String! {
+    match self.get(name)?.to_string() {
+      some(t) -> t
+      none -> return Invalid("nats: object {name} isn't text")
+    }
+  }
+
+  // Writes an object's data to the file at `path`.
+  fn get_file(self, name: String, path: String) -> ! {
+    fs.write_bytes(path, self.get(name)?)
+  }
+
+  // An object's description; NotFound if it isn't there or was deleted.
+  fn get_info(self, name: String) -> ObjectInfo! {
+    let info = self.info_any(name)?
+    if info.deleted {
+      return NotFound("nats: object {name} not found", {"name": name})
+    }
+    info
+  }
+
+  // Its description, even if deleted.
+  private fn info_any(self, name: String) -> ObjectInfo! {
+    check_object_name(name)?
+    let m = self.js.direct_get_last(self.stream, self.meta_subject(name)) catch NotFound {
+      return NotFound("nats: object {name} not found", {"name": name})
+    }
+    object_info_of(m.text())
+  }
+
+  // Changes an object's name, description, headers or metadata (not its
+  // data). A new name must be free.
+  fn update_meta(self, name: String, meta: ObjectMeta) -> ! {
+    check_object_name(meta.name)?
+    let info = self.get_info(name)?
+    if meta.name != name {
+      match self.get_info(meta.name) {
+        ok(_) -> return Conflict("nats: object {meta.name} already exists", {"name": meta.name})
+        err(_) -> {}
+      }
+    }
+    var changed = info
+    changed.name = meta.name
+    changed.description = meta.description
+    changed.headers = meta.headers
+    changed.metadata = meta.metadata
+    self.write_meta(changed)?
+    if meta.name != name {
+      // The old name's description goes.
+      let _n = self.js.purge(self.stream, self.meta_subject(name), 0, 0)?
+    }
+  }
+
+  // Deletes an object: its data goes, a description marked deleted stays
+  // (watchers see it).
+  fn delete(self, name: String) -> ! {
+    let info = self.get_info(name)?
+    var gone = info
+    gone.deleted = true
+    gone.size = 0
+    gone.chunks = 0
+    gone.digest = ""
+    gone.modified = time.now().iso()
+    self.write_meta(gone)?
+    if info.nuid != "" {
+      let _n = self.js.purge(self.stream, self.chunk_subject(info.nuid), 0, 0)?
+    }
+  }
+
+  // An object that points to another, here or in another bucket.
+  fn add_link(self, name: String, target: ObjectInfo) -> ObjectInfo! {
+    check_object_name(name)?
+    if target.deleted {
+      return Invalid("nats: can't link to a deleted object ({target.name})")
+    }
+    match target.link {
+      some(_) -> return Invalid("nats: can't link to a link ({target.name})")
+      none -> {}
+    }
+    self.link_to(name, ObjectLink(target.bucket, target.name))
+  }
+
+  // An object that points to a whole bucket.
+  fn add_bucket_link(self, name: String, other: ObjectStore) -> ObjectInfo! {
+    check_object_name(name)?
+    self.link_to(name, ObjectLink(other.bucket, ""))
+  }
+
+  private fn link_to(self, name: String, l: ObjectLink) -> ObjectInfo! {
+    match self.get_info(name) {
+      ok(existing) -> match existing.link {
+        some(_) -> {}
+        none -> return Conflict("nats: object {name} already exists and isn't a link", {"name": name})
+      }
+      err(_) -> {}
+    }
+    let info = ObjectInfo(name, "", {}, {}, self.bucket, messages.nuid(), 0, time.now().iso(), 0, "", false, l, 0)
+    self.write_meta(info)?
+    info
+  }
+
+  // Every object's description (deleted ones too, if `deleted`).
+  fn list(self) -> List[ObjectInfo]! {
+    self.list_all(false)
+  }
+
+  fn list_all(self, deleted: Bool) -> List[ObjectInfo]! {
+    var out: List[ObjectInfo] = []
+    for m in read_subject(self.js, self.stream, ["$O.{self.bucket}.M.>"], consumer_settings.LastPerSubject, false)? {
+      let info = object_info_of(m.text())?
+      if deleted or not info.deleted {
+        out.push(info)
+      }
+    }
+    out
+  }
+
+  // Changes to the bucket's objects, as they happen: first each object's
+  // description.
+  fn watch(self) -> ObjectWatcher! {
+    self.watch_with(watch_options())
+  }
+
+  fn watch_with(self, o: KvWatchOptions) -> ObjectWatcher! {
+    // A watch over the descriptions, through the key-value machinery.
+    let kv = KeyValue(self.js, self.bucket, self.stream, "$O.{self.bucket}.M.")
+    let w = kv.watch_with(">", o)?
+    ObjectWatcher(w)
+  }
+
+  // No more changes, ever.
+  fn seal(self) -> ! {
+    var cfg = self.js.stream_info(self.stream)?.config
+    cfg.sealed = true
+    let _i = self.js.update_stream(cfg)?
+  }
+
+  fn status(self) -> ObjectStoreStatus! {
+    object_status_of(self.bucket, self.js.stream_info(self.stream)?)
+  }
+}
+
+extend JetStream {
+  fn create_object_store(self, cfg: ObjectStoreConfig) -> ObjectStore! {
+    let _info = self.add_stream(object_stream(cfg)?)?
+    ObjectStore(self, cfg.bucket, "OBJ_{cfg.bucket}")
+  }
+
+  fn update_object_store(self, cfg: ObjectStoreConfig) -> ObjectStore! {
+    let _info = self.update_stream(object_stream(cfg)?)?
+    ObjectStore(self, cfg.bucket, "OBJ_{cfg.bucket}")
+  }
+
+  fn create_or_update_object_store(self, cfg: ObjectStoreConfig) -> ObjectStore! {
+    let _info = self.create_or_update_stream(object_stream(cfg)?)?
+    ObjectStore(self, cfg.bucket, "OBJ_{cfg.bucket}")
+  }
+
+  // An object store that exists; NotFound if it doesn't.
+  fn object_store(self, bucket: String) -> ObjectStore! {
+    check_bucket(bucket)?
+    let _info = self.stream_info("OBJ_{bucket}") catch NotFound {
+      return NotFound("nats: no object store {bucket}", {"bucket": bucket})
+    }
+    ObjectStore(self, bucket, "OBJ_{bucket}")
+  }
+
+  fn delete_object_store(self, bucket: String) -> ! {
+    check_bucket(bucket)?
+    self.delete_stream("OBJ_{bucket}") catch NotFound {
+      return NotFound("nats: no object store {bucket}", {"bucket": bucket})
+    }
+  }
+
+  fn object_store_names(self) -> List[String]! {
+    var out: List[String] = []
+    for name in self.stream_names("$O.*.C.>")? {
+      if name.starts_with("OBJ_") {
+        out.push(name.slice(4, name.len()))
+      }
+    }
+    out
+  }
+
+  fn object_store_statuses(self) -> List[ObjectStoreStatus]! {
+    var out: List[ObjectStoreStatus] = []
+    for info in self.streams()? {
+      if info.config.name.starts_with("OBJ_") {
+        out.push(object_status_of(info.config.name.slice(4, info.config.name.len()), info))
+      }
+    }
+    out
+  }
+}
+
+private fn object_status_of(bucket: String, info: StreamInfo) -> ObjectStoreStatus {
+  let c = info.config
+  ObjectStoreStatus(bucket, c.description, c.max_age_ms, c.storage, c.replicas, c.sealed, info.state.bytes, c.compression == stream_settings.S2, c.metadata)
+}

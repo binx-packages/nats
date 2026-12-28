@@ -1,0 +1,207 @@
+/*
+  Ordered consumers: every message in order, made again after a gap.
+*/
+
+import time
+import jetstream.api.{check_name, is_not_found}
+import jetstream.consumer_settings.{ConsumerConfig, DeliverPolicy, ReplayPolicy, ephemeral}
+import jetstream.contexts.{JetStream}
+import jetstream.pulling.{consume_options}
+import messages.messages.{Msg, MsgMeta}
+
+type OrderedConfig {
+  // The subjects it reads (empty: all the stream's).
+  filter_subjects: List[String]
+  deliver_policy: DeliverPolicy
+  opt_start_seq: Int
+  // RFC 3339, for `FromTime`.
+  opt_start_time: String
+  replay_policy: ReplayPolicy
+  // Messages without their data (headers and Nats-Msg-Size).
+  headers_only: Bool
+  // The server removes the consumer after this long without the client.
+  inactive_threshold_ms: Int
+  // Times it may be remade before it gives up (-1: no limit).
+  max_resets: Int
+}
+
+type Ordered {
+  messages: Channel[Msg]
+  // Receives true once the messages there were when it started have all
+  // come (at once if there were none).
+  ready: Channel[Bool]
+  // Why it ended: "stopped", or the stream gone, or too many resets.
+  ended: Channel[String]
+  stopping: Channel[Bool]
+
+  // The next message; none once ended.
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  fn next_within(self, ms: Int) -> Msg? {
+    self.messages.receive_within(ms).value()
+  }
+
+  // Stops it and removes its consumer from the server.
+  fn stop(self) {
+    self.stopping.send(true)
+  }
+}
+
+/*
+  An ordered consumer's process. Each message's consumer sequence must
+  follow the last; a gap (a lost message, a restarted server) starts a
+  new consumer right after the last message seen, so nothing is skipped
+  or repeated. `each` gets every message in order; `done` the reason it
+  ended. `ready` gets true once caught up (nothing pending).
+*/
+// What an ordered consumer's process needs: where it reads, and how it talks back.
+type OrderedRun {
+  js: JetStream
+  stream: String
+  first: ConsumerConfig
+  max_resets: Int
+  ready: Channel[Bool]
+  stop: Channel[Bool]
+  started: Channel[String!]
+}
+
+extend JetStream {
+  // Creates a bucket (Conflict if it exists with other settings).
+  /*
+    An ordered consumer: the stream's messages (or those its filters
+    pick), each once, in order, without acknowledgements. The client
+    makes it, and remakes it from where it was when something is lost (a
+    gap, a restarted server). For reading a stream through: replays,
+    caches, reports.
+  */
+  fn ordered_consumer(self, stream: String, o: OrderedConfig) -> Ordered! {
+    check_name("stream", stream)?
+    var c = ephemeral()
+    c.filter_subjects = o.filter_subjects
+    c.ack_policy = consumer_settings.AckNone
+    c.deliver_policy = o.deliver_policy
+    c.opt_start_seq = o.opt_start_seq
+    c.opt_start_time = o.opt_start_time
+    c.replay_policy = o.replay_policy
+    c.headers_only = o.headers_only
+    c.memory_storage = true
+    c.replicas = 1
+    c.max_deliver = 1
+    c.inactive_threshold_ms = o.inactive_threshold_ms
+    let out: Channel[Msg] = channel(256)
+    let ended: Channel[String] = channel(1)
+    let ready: Channel[Bool] = channel(1)
+    let stop: Channel[Bool] = channel(1)
+    let started: Channel[String!] = channel(1)
+    let each = fn(m: Msg, meta: MsgMeta) { out.send(m) }
+    let done = fn(why: String) {
+      ended.send(why)
+      out.close()
+    }
+    spawn ordered_run(OrderedRun(self, stream, c, o.max_resets, ready, stop, started), each, done)
+    // The process always says, first, whether it started.
+    let first: String! = started.receive() ?? Unavailable("nats: the ordered consumer ended before it started")
+    let _name = first?
+    Ordered(out, ready, ended, stop)
+  }
+}
+
+fn ordered() -> OrderedConfig {
+  OrderedConfig([], consumer_settings.DeliverAll, 0, "", consumer_settings.ReplayInstant, false, 300_000, -1)
+}
+
+fn ordered_run(r: OrderedRun, each: fn(Msg, MsgMeta), done: fn(String)) {
+  let js = r.js
+  let stream = r.stream
+  let max_resets = r.max_resets
+  let ready = r.ready
+  let stop = r.stop
+  let started = r.started
+  var c = r.first
+  var told = false
+  // `ready` holds one value: sent once.
+  var said_ready = false
+  var last_seq = 0
+  var resets = 0
+  var opts = consume_options()
+  opts.batch = 256
+  opts.expires_ms = 5_000
+  opts.heartbeat_ms = 2_000
+  while true {
+    let info = js.add_consumer(stream, c) catch e {
+      if not told {
+        started.send(e)
+        return
+      }
+      // The stream is gone: it ends. Anything else (a server coming
+      // back): try again a moment later.
+      if is_not_found(e) {
+        done("nats: the stream {stream} is gone")
+        return
+      }
+      time.sleep(500)
+      continue
+    }
+    if not told {
+      started.send(info.name)
+      told = true
+    }
+    if info.pending == 0 and not said_ready {
+      ready.send(true)
+      said_ready = true
+    }
+    // The consumer was just made: only a lost connection fails here, and
+    // the next round finds out.
+    let p = js.consume_with(stream, info.name, opts) catch e {
+      time.sleep(500)
+      continue
+    }
+    var expect = 1
+    var restart = false
+    while not restart {
+      match stop.receive_within(0).value() {
+        some(_) -> {
+          p.stop()
+          js.delete_consumer(stream, info.name) catch e {}
+          done("stopped")
+          return
+        }
+        none -> {}
+      }
+      match p.next_within(250) {
+        some(m) -> {
+          let meta = m.metadata() catch e {
+            continue
+          }
+          if meta.consumer_seq != expect {
+            restart = true
+            continue
+          }
+          expect += 1
+          last_seq = meta.stream_seq
+          each(m, meta)
+          if meta.pending == 0 and not said_ready {
+            ready.send(true)
+            said_ready = true
+          }
+        }
+        none -> match p.ended.receive_within(0).value() {
+          some(_) -> restart = true
+          none -> {}
+        }
+      }
+    }
+    p.stop()
+    js.delete_consumer(stream, info.name) catch e {}
+    resets += 1
+    if max_resets >= 0 and resets > max_resets {
+      done("nats: the ordered consumer was reset more than {max_resets} times")
+      return
+    }
+    c.deliver_policy = consumer_settings.FromSequence
+    c.opt_start_seq = last_seq + 1
+    c.opt_start_time = ""
+  }
+}

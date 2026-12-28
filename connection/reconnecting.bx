@@ -1,0 +1,224 @@
+/*
+  A connection lost: the servers tried in turn, and every subscription
+  made again.
+*/
+
+import math
+import process
+import time
+import connection.addresses.{Server}
+import connection.events.{Info}
+import connection.failures.{as_error}
+import connection.opening.{Linked, link_up}
+import connection.owner.{DOWN, DRAINS, Owner, PingWait, UP, sub_line, tick}
+import connection.wire.{read_frames}
+
+extend Owner {
+  // The connection was lost: reconnect (if allowed), or end.
+  var fn lost(self, why: String) {
+    // A server that said why it closed: that's the reason.
+    let reason = if self.why != "" { self.why } else { why }
+    if not self.cfg.reconnect or self.state == DRAINS {
+      self.why = reason
+      self.finish(reason)
+      return
+    }
+    self.state = DOWN
+    self.why = ""
+    self.out = []
+    self.out_size = 0
+    match self.ticker {
+      some(t) -> t.stop()
+      none -> {}
+    }
+    self.ticker = none
+    self.reader.stop()
+    self.link.shut()
+    self.gen += 1
+    self.notify(events.Disconnected(reason))
+    // Flushes can't be answered by this connection's pongs.
+    let e = as_error("Unavailable", "nats: the connection was lost ({reason}); reconnecting", {"reconnecting": "yes"})
+    for p in self.pings {
+      match p.reply {
+        some(r) -> r.send(e)
+        none -> {}
+      }
+    }
+    var drains: List[Int] = []
+    for p in self.pings {
+      for sid in p.drain_sids {
+        drains.push(sid)
+      }
+    }
+    self.pings = []
+    self.pings_out = 0
+    // Subscriptions draining: the server forgot them with the connection.
+    for sid in drains {
+      self.end_sub(sid, "drained")
+    }
+    self.reconnect(reason)
+  }
+
+  var fn reconnect(self, reason: String) {
+    // The server just lost waits its turn: start with the next one.
+    var order = rotate_from(self.servers, self.server)
+    // Every way out is a return: connected, closed by the program, or out
+    // of tries.
+    while true {
+      var tried_any = false
+      for i in 0..order.len() {
+        let s = order[i]
+        if self.cfg.max_reconnects >= 0 and s.tries >= self.cfg.max_reconnects {
+          continue
+        }
+        tried_any = true
+        // Not the same server again before reconnect_wait has passed.
+        let jitter = if s.secure { self.cfg.reconnect_jitter_tls } else { self.cfg.reconnect_jitter }
+        let ready_at = s.last_try + self.cfg.reconnect_wait + (if jitter > 0 { math.random_int(0, jitter) } else { 0 })
+        self.wait_until(ready_at)
+        if self.state != DOWN {
+          return
+        }
+        var t = s
+        t.tries += 1
+        t.last_try = time.now_ms()
+        order[i] = t
+        self.servers = replace_server(self.servers, t)
+        match link_up(self.cfg, t) {
+          ok(l) -> {
+            var good = t
+            good.tries = 0
+            self.servers = replace_server(self.servers, good)
+            self.up(l, good)
+            self.stats.reconnects += 1
+            self.notify(events.Reconnected(server_url(good)))
+            return
+          }
+          err(e) -> {}
+        }
+      }
+      if not tried_any {
+        self.why = "{reason}; no server answered after {self.cfg.max_reconnects} tries each"
+        self.finish(self.why)
+        return
+      }
+      order = self.servers
+    }
+  }
+
+  // Waits until `at`, answering the program meanwhile.
+  var fn wait_until(self, at: Int) {
+    while self.state == DOWN {
+      let left = at - time.now_ms()
+      if left <= 0 {
+        return
+      }
+      match self.box.receive_within(left).value() {
+        some(cmd) -> self.handle(cmd)
+        none -> {}
+      }
+    }
+  }
+
+  // Connected (again): the reader, the keepalive, the subscriptions, and
+  // what was published meanwhile.
+  var fn up(self, l: Linked, s: Server) {
+    self.link = l.link
+    self.info = l.info
+    self.server = s
+    if self.cfg.use_discovered {
+      self.discover(l.info)
+    }
+    self.state = UP
+    self.reader = spawn read_frames(l.link, self.box, l.rest, l.info.max_payload, self.gen)
+    self.ticker = spawn tick(self.box, self.cfg.ping_interval, self.gen)
+    for sid in self.subs.keys() {
+      match self.subs[sid] {
+        some(x) -> {
+          self.write(sub_line(x.subject, x.queue, sid))
+          if x.max > 0 {
+            self.write("UNSUB {sid} {x.max - x.delivered}\r\n".to_bytes())
+          }
+        }
+        none -> {}
+      }
+    }
+    if self.resp_prefix != "" {
+      self.write("SUB {self.resp_prefix}.* {self.resp_sid}\r\n".to_bytes())
+    }
+    for frame in self.held {
+      self.write(frame)
+    }
+    // Flushes and drains asked for while reconnecting: their pings.
+    for p in self.pings {
+      self.write("PING\r\n".to_bytes())
+    }
+    self.held = []
+    self.held_size = 0
+    self.write_out()
+  }
+}
+
+fn server_url(s: Server) -> String {
+  var scheme = if s.secure { "tls" } else { "nats" }
+  // WebSocket's path, when it isn't the root.
+  var path = ""
+  if s.web {
+    scheme = if s.secure { "wss" } else { "ws" }
+    path = if s.path == "/" { "" } else { s.path }
+  }
+  if s.host.contains(":") {
+    return "{scheme}://[{s.host}]:{s.port}{path}"
+  }
+  "{scheme}://{s.host}:{s.port}{path}"
+}
+
+private fn replace_server(list: List[Server], s: Server) -> List[Server] {
+  var out: List[Server] = []
+  for x in list {
+    if x.host == s.host and x.port == s.port {
+      out.push(s)
+    } else {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// The servers, starting after `s`.
+private fn rotate_from(list: List[Server], s: Server) -> List[Server] {
+  var at = 0
+  var i = 0
+  for x in list {
+    if x.host == s.host and x.port == s.port {
+      at = i + 1
+    }
+    i += 1
+  }
+  var out: List[Server] = []
+  for k in 0..list.len() {
+    out.push(list[(at + k) % list.len()])
+  }
+  out
+}
+
+// A later INFO updates what changes (limits, announced servers, lame duck).
+fn merge_info(old: Info, new: Info) -> Info {
+  var i = old
+  if new.max_payload > 0 {
+    i.max_payload = new.max_payload
+  }
+  i.connect_urls = new.connect_urls
+  i.ldm = new.ldm
+  i
+}
+
+fn drop_first(ps: List[PingWait]) -> List[PingWait] {
+  var out: List[PingWait] = []
+  var i = 1
+  while i < ps.len() {
+    out.push(ps[i])
+    i += 1
+  }
+  out
+}

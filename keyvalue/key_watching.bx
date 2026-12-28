@@ -1,0 +1,45 @@
+/*
+  Watching a bucket: each change as it comes.
+*/
+
+import keyvalue.buckets.{KvEntry}
+
+// How a watch starts and what it shows.
+type KvWatchOptions {
+  // Every value each key kept, not only its last.
+  include_history: Bool
+  // No markers of removed keys.
+  ignore_deletes: Bool
+  // Entries without their values (keys and revisions only).
+  meta_only: Bool
+  // Only changes from now on.
+  updates_only: Bool
+  // Changes from this revision on (0: not used).
+  resume_from: Int
+}
+
+fn watch_options() -> KvWatchOptions {
+  KvWatchOptions(false, false, false, false, 0)
+}
+
+// Changes to a bucket's keys.
+type KvWatcher {
+  updates: Channel[KvEntry]
+  // Receives true once the values there were when it started have all
+  // come (at once if there were none).
+  ready: Channel[Bool]
+  stopping: Channel[Bool]
+  consumer: String
+
+  fn next(self) -> KvEntry? {
+    self.updates.receive()
+  }
+
+  fn next_within(self, ms: Int) -> KvEntry? {
+    self.updates.receive_within(ms).value()
+  }
+
+  fn stop(self) {
+    self.stopping.send(true)
+  }
+}

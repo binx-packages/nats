@@ -1,0 +1,66 @@
+/*
+  What a connection tells of itself: events, its status, its numbers, and
+  what the server said.
+*/
+
+enum Event {
+  // The connection was lost; reconnecting (if allowed).
+  Disconnected(reason: String)
+  // Connected again, to this server.
+  Reconnected(server: String)
+  // The cluster announced servers to use: their addresses.
+  Discovered(servers: List[String])
+  // The server is shutting down soon (lame duck mode): the connection
+  // moves to another before it does.
+  LameDuck
+  // Something the server refused after the fact (a publish to a subject
+  // the user may not use: "Permissions Violation for Publish to ...").
+  ServerError(text: String)
+  // A subscription that wasn't read fast enough dropped messages.
+  SlowConsumer(subject: String)
+  // The connection ended; "closed" if the program closed it.
+  Closed(reason: String)
+}
+
+// Counters since the connection opened.
+// What a connection is doing.
+enum Status {
+  Connected = "connected"
+  // The connection was lost: trying the servers again.
+  Reconnecting = "reconnecting"
+  // Its subscriptions finish what they received, then it ends.
+  Draining = "draining"
+  // For good: the program closed it, or there were no tries left.
+  Ended = "closed"
+}
+
+type Stats {
+  in_msgs: Int
+  out_msgs: Int
+  in_bytes: Int
+  out_bytes: Int
+  reconnects: Int
+}
+
+// What the server says about itself (its INFO).
+type Info {
+  server_id: String
+  server_name: String?
+  version: String
+  proto: Int?
+  host: String?
+  port: Int?
+  max_payload: Int
+  headers: Bool?
+  auth_required: Bool?
+  tls_required: Bool?
+  tls_available: Bool?
+  jetstream: Bool?
+  cluster: String?
+  domain: String?
+  connect_urls: List[String]?
+  ldm: Bool?
+  client_id: Int?
+  client_ip: String?
+  nonce: String?
+}

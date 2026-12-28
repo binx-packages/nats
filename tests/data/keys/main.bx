@@ -15,6 +15,7 @@ import base64
 import crypto
 import fs
 import nats
+import login.{nkeys}
 
 fn key(prefix: Int, label: String) -> nats.KeyPair {
   nats.KeyPair(prefix, crypto.sha256("binx nats test {label}".to_bytes()))
@@ -45,7 +46,7 @@ fn write(path: String, text: String) -> ! {
 
 fn main() -> ! {
   // NKey login.
-  let nkey_user = key(nats.USER, "nkey user")
+  let nkey_user = key(nkeys.USER, "nkey user")
   write("../user.nk", nkey_user.seed_text() + "\n")?
   write("../nkey.conf", """
     # A server where one user logs in by NKey (see keys/main.bx).
@@ -59,9 +60,9 @@ fn main() -> ! {
     """)?
 
   // Operator mode: operator, account, user.
-  let operator = key(nats.OPERATOR, "operator")
-  let account = key(nats.ACCOUNT, "account")
-  let user = key(nats.USER, "jwt user")
+  let operator = key(nkeys.OPERATOR, "operator")
+  let account = key(nkeys.ACCOUNT, "account")
+  let user = key(nkeys.USER, "jwt user")
   let operator_jwt = jwt(operator, operator.public_key(), "binx-test", "\"nats\":\{\"type\":\"operator\",\"version\":2}")
   let account_jwt = jwt(operator, account.public_key(), "montreal", "\"nats\":\{\"limits\":\{\"subs\":-1,\"data\":-1,\"payload\":-1,\"imports\":-1,\"exports\":-1,\"wildcards\":true,\"conn\":-1,\"leaf\":-1},\"default_permissions\":\{\"pub\":\{},\"sub\":\{}},\"type\":\"account\",\"version\":2}")
   let user_jwt = jwt(account, user.public_key(), "ana", "\"nats\":\{\"pub\":\{},\"sub\":\{},\"subs\":-1,\"data\":-1,\"payload\":-1,\"type\":\"user\",\"version\":2}")

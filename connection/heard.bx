@@ -1,0 +1,160 @@
+/*
+  What the server sends to the process that owns the socket: messages,
+  pongs, failures, and the servers of its cluster.
+*/
+
+import connection.addresses.{Server, host_port, unquote}
+import connection.events.{Event, Info}
+import connection.failures.{as_error}
+import connection.owner.{DRAINS, In, Owner}
+import connection.reconnecting.{drop_first, merge_info}
+import connection.wire.{decode_headers}
+import messages.messages.{Msg}
+import messages.subjects.{visible_subject}
+import messages.{subscriptions}
+
+extend Owner {
+  var fn got(self, f: In) {
+    match f {
+      M(subject, sid, reply, head, data) -> self.message(subject, sid, reply, head, data)
+      Ping -> self.write("PONG\r\n".to_bytes())
+      Pong -> self.pong()
+      Ok -> {}
+      Err(text) -> self.server_err(text)
+      Hello(info, text) -> self.hello(info)
+    }
+  }
+
+  var fn message(self, subject: String, sid: Int, reply: String, head: Bytes, data: Bytes) {
+    self.stats.in_msgs += 1
+    self.stats.in_bytes += data.len()
+    var m = Msg(subject, reply, data, {}, 0, "", none)
+    if head.len() > 0 {
+      let h = decode_headers(head) catch e {
+        self.notify(events.ServerError("a message on {visible_subject(subject)} with headers that can't be read"))
+        return
+      }
+      m.headers = h.headers
+      m.status = h.status
+      m.description = h.description
+    }
+
+    // An answer to a request.
+    if sid == self.resp_sid and self.resp_prefix != "" {
+      let id = subject.slice(self.resp_prefix.len() + 1, subject.len())
+      match self.answers[id] {
+        some(r) -> {
+          self.answers.remove(id)
+          if m.status == 503 {
+            r.send(as_error("Unavailable", "nats: no one is listening on the subject", {"no_responders": "yes"}))
+          } else {
+            r.send(m)
+          }
+        }
+        none -> {}
+      }
+      return
+    }
+
+    match self.subs[sid] {
+      none -> {}
+      some(s) -> {
+        var x = s
+        x.delivered += 1
+        if x.pending_msgs >= x.limit_msgs or x.pending_bytes + data.len() > x.limit_bytes {
+          x.dropped += 1
+          if not x.slow {
+            x.slow = true
+            self.subs[sid] = x
+            self.notify(events.SlowConsumer(x.subject))
+          } else {
+            self.subs[sid] = x
+          }
+        } else {
+          x.pending_msgs += 1
+          x.pending_bytes += data.len()
+          self.subs[sid] = x
+          x.inbox.send(subscriptions.Deliver(m, sid))
+        }
+        if x.max > 0 and x.delivered >= x.max {
+          self.end_sub(sid, "auto-unsubscribed after {x.max} messages")
+        }
+      }
+    }
+  }
+
+  var fn pong(self) {
+    self.pings_out = 0
+    if self.pings.len() == 0 {
+      return
+    }
+    let p = self.pings[0]
+    self.pings = drop_first(self.pings)
+    match p.reply {
+      some(r) -> r.send(true)
+      none -> {}
+    }
+    for sid in p.drain_sids {
+      if self.state == DRAINS {
+        self.close_sub(sid)
+      } else {
+        self.end_sub(sid, "drained")
+      }
+    }
+    self.check_drained()
+  }
+
+  var fn server_err(self, text: String) {
+    let t = unquote(text)
+    let lower = t.lower()
+    // Refusals after the fact: the connection stays.
+    if lower.starts_with("permissions violation") or lower.starts_with("invalid subject") or lower.starts_with("invalid queue") {
+      self.notify(events.ServerError(t))
+      return
+    }
+    // Anything else closes the connection: the server says why first.
+    self.why = t
+    self.notify(events.ServerError(t))
+  }
+
+  // An INFO after connecting: servers announced, lame duck mode.
+  var fn hello(self, info: Info) {
+    let before = self.servers.len()
+    if self.cfg.use_discovered {
+      self.discover(info)
+    }
+    if self.servers.len() > before {
+      var urls: List[String] = []
+      for u in info.connect_urls ?? [] {
+        urls.push(u)
+      }
+      self.notify(events.Discovered(urls))
+    }
+    if info.ldm ?? false {
+      self.notify(events.LameDuck)
+    }
+    self.info = merge_info(self.info, info)
+  }
+
+  var fn discover(self, info: Info) {
+    for u in info.connect_urls ?? [] {
+      let hp = host_port(u, u, 4222) catch e { continue }
+      var known = false
+      for s in self.servers {
+        if s.host == hp.host and s.port == hp.port {
+          known = true
+        }
+      }
+      if not known {
+        // A WebSocket client is told the servers' WebSocket ports.
+        self.servers.push(Server(hp.host, hp.port, self.server.secure, self.server.web, self.server.path, true, 0, 0))
+      }
+    }
+  }
+
+  var fn notify(self, e: Event) {
+    for l in self.listeners {
+      l.send(e)
+    }
+  }
+}

@@ -1,0 +1,47 @@
+/*
+  JetStream on a connection, of the server's own domain or another. Its
+  functions are in the files beside this one: importing them here makes
+  them a part of every JetStream.
+*/
+
+import connection.connections.{Conn}
+import jetstream.{account, consumers, ordered, publishing, pulling, pushing, stored, streams}
+import keyvalue.{buckets}
+import objects.{stores}
+
+// JetStream keeps messages. A stream stores what's published on its
+// subjects; a consumer reads them back and remembers which ones were
+// acknowledged. All of it goes through requests to the server's API
+// ($JS.API.*), with JSON both ways.
+
+type JetStream {
+  conn: Conn
+  // "$JS.API", "$JS.<domain>.API", or the prefix an account imports.
+  prefix: String
+  // How long each API request waits for its answer.
+  timeout_ms: Int
+
+  // The same JetStream, with another time limit for its requests.
+  fn with_timeout(self, ms: Int) -> JetStream {
+    JetStream(self.conn, self.prefix, ms)
+  }
+}
+
+// JetStream on this connection, in the account's own domain.
+fn jetstream(conn: Conn) -> JetStream {
+  JetStream(conn, "$JS.API", 5_000)
+}
+
+// JetStream in another domain (a leaf node's, for example).
+fn jetstream_domain(conn: Conn, domain: String) -> JetStream {
+  JetStream(conn, "$JS.{domain}.API", 5_000)
+}
+
+// JetStream through an API another account exports under `prefix`.
+fn jetstream_prefix(conn: Conn, prefix: String) -> JetStream {
+  var p = prefix
+  while p.ends_with(".") {
+    p = p.slice(0, p.len() - 1)
+  }
+  JetStream(conn, p, 5_000)
+}

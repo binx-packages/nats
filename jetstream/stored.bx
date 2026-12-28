@@ -1,0 +1,158 @@
+/*
+  Messages read straight from a stream, by number or by subject, and
+  deleted.
+*/
+
+import base64
+import json
+import connection.failures.{as_error}
+import connection.wire.{decode_headers}
+import jetstream.api.{api, check_name, obj}
+import jetstream.contexts.{JetStream}
+import messages.messages.{Msg}
+import messages.subjects.{check_subject}
+
+// A message as the stream stored it.
+type StoredMsg {
+  subject: String
+  seq: Int
+  data: Bytes
+  headers: Map[String, List[String]]
+  // RFC 3339, when it was stored.
+  time: String
+
+  fn text(self) -> String {
+    self.data.to_string() ?? ""
+  }
+
+  fn header_value(self, name: String) -> String? {
+    first_header(self.headers, name)
+  }
+}
+
+type WireStored {
+  subject: String
+  seq: Int
+  hdrs: String?
+  data: String?
+  time: String?
+}
+
+type WireStoredReply {
+  message: WireStored
+}
+
+extend JetStream {
+  // The message with this sequence.
+  fn get_msg(self, stream: String, seq: Int) -> StoredMsg! {
+    check_name("stream", stream)?
+    stored_of(api(self, "STREAM.MSG.GET.{stream}", obj().raw("seq", "{seq}").done())?)
+  }
+
+  // The newest message on `subject`.
+  fn get_last_msg(self, stream: String, subject: String) -> StoredMsg! {
+    check_name("stream", stream)?
+    stored_of(api(self, "STREAM.MSG.GET.{stream}", obj().text("last_by_subj", subject).done())?)
+  }
+
+  // The first message on `subject` at or after sequence `seq`.
+  fn get_next_msg(self, stream: String, seq: Int, subject: String) -> StoredMsg! {
+    check_name("stream", stream)?
+    stored_of(api(self, "STREAM.MSG.GET.{stream}", obj().raw("seq", "{seq}").text("next_by_subj", subject).done())?)
+  }
+
+  // Direct reads: answered by any server with a copy (the stream must
+  // allow_direct), faster, but may lag the leader by a moment.
+  fn direct_get(self, stream: String, seq: Int) -> StoredMsg! {
+    self.direct(stream, "", obj().raw("seq", "{seq}").done())
+  }
+
+  fn direct_get_last(self, stream: String, subject: String) -> StoredMsg! {
+    check_subject(subject, false)?
+    self.direct(stream, ".{subject}", "")
+  }
+
+  fn direct_get_next(self, stream: String, seq: Int, subject: String) -> StoredMsg! {
+    self.direct(stream, "", obj().raw("seq", "{seq}").text("next_by_subj", subject).done())
+  }
+
+  private fn direct(self, stream: String, last: String, body: String) -> StoredMsg! {
+    check_name("stream", stream)?
+    let m = self.conn.request("{self.prefix}.DIRECT.GET.{stream}{last}", body, self.timeout_ms) catch e {
+      if (e.fields["no_responders"] ?? "") == "yes" {
+        return as_error("Unavailable", "nats: no server answers direct reads of {stream} (does it allow_direct?)", {"no_responders": "yes"})
+      }
+      return e
+    }
+    direct_of(m)
+  }
+
+  // Removes one message. `erase`: overwrite its data on disk too.
+  fn delete_msg(self, stream: String, seq: Int, erase: Bool) -> ! {
+    check_name("stream", stream)?
+    let body = obj().raw("seq", "{seq}").raw("no_erase", if erase { "false" } else { "true" }).done()
+    let _r = api(self, "STREAM.MSG.DELETE.{stream}", body)?
+  }
+}
+
+fn first_header(headers: Map[String, List[String]], name: String) -> String? {
+  let lower = name.lower()
+  for k in headers.keys() {
+    if k.lower() == lower {
+      let values = headers[k] ?? []
+      if values.len() > 0 {
+        return values[0]
+      }
+    }
+  }
+  none
+}
+
+private fn stored_of(text: String) -> StoredMsg! {
+  let w: WireStoredReply? = json.decode(text)
+  let m = match w {
+    some(r) -> r.message
+    none -> return Failed("nats: JetStream sent a stored message this client can't read")
+  }
+  let data = match base64.decode(m.data ?? "") {
+    some(v) -> v
+    none -> return Failed("nats: a stored message whose data isn't base64")
+  }
+  var headers: Map[String, List[String]] = {}
+  let h = m.hdrs ?? ""
+  if h != "" {
+    let raw = match base64.decode(h) {
+      some(v) -> v
+      none -> return Failed("nats: a stored message whose headers aren't base64")
+    }
+    headers = decode_headers(raw)?.headers
+  }
+  StoredMsg(m.subject, m.seq, data, headers, m.time ?? "")
+}
+
+// A direct read's answer: the message itself, its place in the headers.
+private fn direct_of(m: Msg) -> StoredMsg! {
+  if m.status == 404 {
+    return NotFound("nats: JetStream: no message found", {"code": "404"})
+  }
+  if m.status != 0 {
+    return Failed("nats: JetStream: {m.status} {m.description}", {"code": "{m.status}"})
+  }
+  let subject = match first_header(m.headers, "Nats-Subject") {
+    some(v) -> v
+    none -> return Failed("nats: a direct read without Nats-Subject")
+  }
+  let seq = match (first_header(m.headers, "Nats-Sequence") ?? "").to_int() {
+    some(v) -> v
+    none -> return Failed("nats: a direct read without Nats-Sequence")
+  }
+  let when = first_header(m.headers, "Nats-Time-Stamp") ?? ""
+  var headers: Map[String, List[String]] = {}
+  for k in m.headers.keys() {
+    let lower = k.lower()
+    if lower != "nats-stream" and lower != "nats-subject" and lower != "nats-sequence" and lower != "nats-time-stamp" and lower != "nats-num-pending" and lower != "nats-last-sequence" {
+      headers[k] = m.headers[k] ?? []
+    }
+  }
+  StoredMsg(subject, seq, m.data, headers, when)
+}

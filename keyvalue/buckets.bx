@@ -1,0 +1,374 @@
+/*
+  Buckets: made and found; keys read, written and deleted.
+*/
+
+import time
+import jetstream.consumer_settings.{DeliverPolicy, ephemeral}
+import jetstream.contexts.{JetStream}
+import jetstream.ordered.{OrderedRun, ordered_run}
+import jetstream.stored.{StoredMsg, first_header}
+import jetstream.stream_settings.{Storage}
+import jetstream.streams.{StreamInfo}
+import keyvalue.bucket_settings.{KvConfig, check_bucket, check_key, kv_stream}
+import keyvalue.key_watching.{KvWatchOptions, KvWatcher, watch_options}
+import messages.messages.{Msg, MsgMeta, msg, msg_bytes}
+import objects.object_watching.{read_subject}
+
+// What was done to a key.
+enum Operation {
+  Put = "PUT"
+  // Removed: the values it had stay in its history.
+  Deleted = "DEL"
+  // Removed with its history, by hand or by its age.
+  Purged = "PURGE"
+}
+
+// One value of a key, or the marker of its removal.
+type KvEntry {
+  bucket: String
+  key: String
+  value: Bytes
+  revision: Int
+  // RFC 3339.
+  created: String
+  // For watchers: how many changes came after this one when it was read.
+  delta: Int
+  operation: Operation
+
+  fn text(self) -> String {
+    self.value.to_string() ?? ""
+  }
+}
+
+type KvStatus {
+  bucket: String
+  // Values and markers kept, in all keys.
+  values: Int
+  history: Int
+  ttl_ms: Int
+  bytes: Int
+  storage: Storage
+  replicas: Int
+  compressed: Bool
+  metadata: Map[String, String]
+  limit_marker_ttl_ms: Int
+}
+
+type KeyValue {
+  js: JetStream
+  bucket: String
+  stream: String
+  // "$KV.<bucket>."
+  prefix: String
+
+  fn put(self, key: String, text: String) -> Int! {
+    self.put_bytes(key, text.to_bytes())
+  }
+
+  // Sets a key; its new revision.
+  fn put_bytes(self, key: String, value: Bytes) -> Int! {
+    check_key(key, false)?
+    self.js.publish_msg(msg_bytes(self.prefix + key, value))?.seq
+  }
+
+  // Sets a key that has no value (never had, or was removed). Conflict if
+  // it has one.
+  fn create(self, key: String, text: String) -> Int! {
+    self.create_bytes(key, text.to_bytes(), 0)
+  }
+
+  // The same, removed by itself after `ttl_ms` (the bucket needs
+  // limit_marker_ttl_ms).
+  fn create_with_ttl(self, key: String, text: String, ttl_ms: Int) -> Int! {
+    self.create_bytes(key, text.to_bytes(), ttl_ms)
+  }
+
+  private fn create_bytes(self, key: String, value: Bytes, ttl_ms: Int) -> Int! {
+    check_key(key, false)?
+    var m = msg_bytes(self.prefix + key, value).expect_last_subject_seq(0)
+    if ttl_ms > 0 {
+      m = m.with_ttl_ms(ttl_ms)
+    }
+    let first = self.js.publish_msg(m) catch Conflict(e) {
+      // Removed before: its marker is the last message. Write after it.
+      let last = self.last(key)?
+      if last.operation == Put {
+        return Conflict("nats: key {key} already has a value", {"key": key, "revision": "{last.revision}"})
+      }
+      var again = msg_bytes(self.prefix + key, value).expect_last_subject_seq(last.revision)
+      if ttl_ms > 0 {
+        again = again.with_ttl_ms(ttl_ms)
+      }
+      return self.js.publish_msg(again)?.seq
+    }
+    first.seq
+  }
+
+  // Sets a key only if its revision is still `last`: Conflict if someone
+  // changed it since it was read.
+  fn update(self, key: String, text: String, last: Int) -> Int! {
+    self.update_bytes(key, text.to_bytes(), last)
+  }
+
+  fn update_bytes(self, key: String, value: Bytes, last: Int) -> Int! {
+    check_key(key, false)?
+    let a = self.js.publish_msg(msg_bytes(self.prefix + key, value).expect_last_subject_seq(last)) catch Conflict(e) {
+      return Conflict("nats: key {key} changed since revision {last}", {"key": key})
+    }
+    a.seq
+  }
+
+  // A key's value; NotFound if it has none.
+  fn get(self, key: String) -> KvEntry! {
+    let e = self.last(key)?
+    if e.operation != Put {
+      return NotFound("nats: key {key} not found", {"key": key})
+    }
+    e
+  }
+
+  // The value a key had at this revision.
+  fn get_revision(self, key: String, revision: Int) -> KvEntry! {
+    check_key(key, false)?
+    let m = self.js.get_msg(self.stream, revision) catch NotFound {
+      return NotFound("nats: key {key} has no revision {revision}", {"key": key})
+    }
+    if m.subject != self.prefix + key {
+      return NotFound("nats: key {key} has no revision {revision}", {"key": key})
+    }
+    let e = self.entry_of(m)
+    if e.operation != Put {
+      return NotFound("nats: key {key} was removed at revision {revision}", {"key": key})
+    }
+    e
+  }
+
+  // The last thing written to a key, a value or a marker.
+  private fn last(self, key: String) -> KvEntry! {
+    check_key(key, false)?
+    let m = self.js.direct_get_last(self.stream, self.prefix + key) catch NotFound {
+      return NotFound("nats: key {key} not found", {"key": key})
+    }
+    self.entry_of(m)
+  }
+
+  private fn entry_of(self, m: StoredMsg) -> KvEntry {
+    KvEntry(self.bucket, m.subject.slice(self.prefix.len(), m.subject.len()), m.data, m.seq, m.time, 0, operation_of(m.headers))
+  }
+
+  // Removes a key: its values stay in its history, with a marker after.
+  fn delete(self, key: String) -> ! {
+    check_key(key, false)?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", Deleted.text()))?
+  }
+
+  // The same, only if its revision is still `last`.
+  fn delete_if(self, key: String, last: Int) -> ! {
+    check_key(key, false)?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", Deleted.text()).expect_last_subject_seq(last)) catch Conflict(e) {
+      return Conflict("nats: key {key} changed since revision {last}", {"key": key})
+    }
+  }
+
+  // Removes a key and its whole history, leaving only a marker.
+  fn purge(self, key: String) -> ! {
+    check_key(key, false)?
+    let _a = self.js.publish_msg(msg(self.prefix + key, "").set_header("KV-Operation", Purged.text()).with_rollup(messages.RollupSubject))?
+  }
+
+  // Every key that has a value.
+  fn keys(self) -> List[String]! {
+    self.keys_matching([">"])
+  }
+
+  // The keys matching any of these patterns (* and > as in subjects).
+  fn keys_matching(self, patterns: List[String]) -> List[String]! {
+    var filters: List[String] = []
+    for p in patterns {
+      check_key(p, true)?
+      filters.push(self.prefix + p)
+    }
+    var out: List[String] = []
+    for e in self.read_all(filters, consumer_settings.LastPerSubject, true)? {
+      if e.operation == Put {
+        out.push(e.key)
+      }
+    }
+    out
+  }
+
+  // Every value a key kept, oldest first, markers included.
+  fn history(self, key: String) -> List[KvEntry]! {
+    check_key(key, false)?
+    let all = self.read_all([self.prefix + key], consumer_settings.DeliverAll, false)?
+    if all.len() == 0 {
+      return NotFound("nats: key {key} not found", {"key": key})
+    }
+    all
+  }
+
+  // Reads what a temporary consumer has, from start to end.
+  private fn read_all(self, filters: List[String], policy: DeliverPolicy, meta_only: Bool) -> List[KvEntry]! {
+    var out: List[KvEntry] = []
+    for m in read_subject(self.js, self.stream, filters, policy, meta_only)? {
+      out.push(self.watched(m)?)
+    }
+    out
+  }
+
+  // A consumer's message as an entry.
+  private fn watched(self, m: Msg) -> KvEntry! {
+    let meta = m.metadata()?
+    KvEntry(self.bucket, m.subject.slice(self.prefix.len(), m.subject.len()), m.data, meta.stream_seq, time.from_unix_ms(meta.timestamp_ns / 1_000_000).iso(), meta.pending, operation_of(m.headers))
+  }
+
+  // Changes to every key, as they happen: first each key's value.
+  fn watch_all(self) -> KvWatcher! {
+    self.watch_with(">", watch_options())
+  }
+
+  fn watch(self, pattern: String) -> KvWatcher! {
+    self.watch_with(pattern, watch_options())
+  }
+
+  fn watch_with(self, pattern: String, o: KvWatchOptions) -> KvWatcher! {
+    check_key(pattern, true)?
+    var c = ephemeral()
+    c.filter_subjects = [self.prefix + pattern]
+    c.ack_policy = consumer_settings.AckNone
+    c.headers_only = o.meta_only
+    c.memory_storage = true
+    c.inactive_threshold_ms = 30_000
+    c.deliver_policy = consumer_settings.LastPerSubject
+    if o.include_history {
+      c.deliver_policy = consumer_settings.DeliverAll
+    }
+    if o.updates_only {
+      c.deliver_policy = consumer_settings.DeliverNew
+    }
+    if o.resume_from > 0 {
+      c.deliver_policy = consumer_settings.FromSequence
+      c.opt_start_seq = o.resume_from
+    }
+    let out: Channel[KvEntry] = channel(256)
+    let ready: Channel[Bool] = channel(1)
+    let stop: Channel[Bool] = channel(1)
+    let started: Channel[String!] = channel(1)
+    let kv = self
+    let each = fn(m: Msg, meta: MsgMeta) {
+      let e = KvEntry(kv.bucket, m.subject.slice(kv.prefix.len(), m.subject.len()), m.data, meta.stream_seq, time.from_unix_ms(meta.timestamp_ns / 1_000_000).iso(), meta.pending, operation_of(m.headers))
+      if not (o.ignore_deletes and e.operation != Put) {
+        out.send(e)
+      }
+    }
+    spawn ordered_run(OrderedRun(self.js, self.stream, c, -1, ready, stop, started), each, fn(why: String) { out.close() })
+    // The watch's process always says, first, whether it started.
+    let first: String! = started.receive() ?? Unavailable("nats: the watch ended before it started")
+    let consumer = first?
+    KvWatcher(out, ready, stop, consumer)
+  }
+
+  // Removes the markers of removed keys: those older than `older_ms`
+  // entirely (0: all of them), the newer ones down to the marker alone.
+  fn purge_deletes(self, older_ms: Int) -> ! {
+    // The date, not time.now_ms() (a clock for measuring durations).
+    let now = time.now().unix_ms()
+    for e in self.read_all([self.prefix + ">"], consumer_settings.LastPerSubject, true)? {
+      if e.operation != Put {
+        let when = (time.parse(e.created) ?? time.from_unix(0)).unix_ms()
+        let keep = if is_old(when, now, older_ms) { 0 } else { 1 }
+        let _n = self.js.purge(self.stream, self.prefix + e.key, keep, 0)?
+      }
+    }
+  }
+
+  fn status(self) -> KvStatus! {
+    kv_status_of(self.bucket, self.js.stream_info(self.stream)?)
+  }
+}
+
+extend JetStream {
+  fn create_key_value(self, cfg: KvConfig) -> KeyValue! {
+    let _info = self.add_stream(kv_stream(cfg)?)?
+    self.bind_kv(cfg.bucket)
+  }
+
+  fn update_key_value(self, cfg: KvConfig) -> KeyValue! {
+    let _info = self.update_stream(kv_stream(cfg)?)?
+    self.bind_kv(cfg.bucket)
+  }
+
+  fn create_or_update_key_value(self, cfg: KvConfig) -> KeyValue! {
+    let _info = self.create_or_update_stream(kv_stream(cfg)?)?
+    self.bind_kv(cfg.bucket)
+  }
+
+  // A bucket that exists; NotFound if it doesn't.
+  fn key_value(self, bucket: String) -> KeyValue! {
+    check_bucket(bucket)?
+    let _info = self.stream_info("KV_{bucket}") catch NotFound {
+      return NotFound("nats: no bucket {bucket}", {"bucket": bucket})
+    }
+    self.bind_kv(bucket)
+  }
+
+  private fn bind_kv(self, bucket: String) -> KeyValue {
+    KeyValue(self, bucket, "KV_{bucket}", "$KV.{bucket}.")
+  }
+
+  // Removes a bucket and all its keys.
+  fn delete_key_value(self, bucket: String) -> ! {
+    check_bucket(bucket)?
+    self.delete_stream("KV_{bucket}") catch NotFound {
+      return NotFound("nats: no bucket {bucket}", {"bucket": bucket})
+    }
+  }
+
+  // Every bucket's name.
+  fn key_value_names(self) -> List[String]! {
+    var out: List[String] = []
+    for name in self.stream_names("$KV.*.>")? {
+      if name.starts_with("KV_") {
+        out.push(name.slice(3, name.len()))
+      }
+    }
+    out
+  }
+
+  // Every bucket's status.
+  fn key_value_statuses(self) -> List[KvStatus]! {
+    var out: List[KvStatus] = []
+    for info in self.streams()? {
+      if info.config.name.starts_with("KV_") {
+        out.push(kv_status_of(info.config.name.slice(3, info.config.name.len()), info))
+      }
+    }
+    out
+  }
+}
+
+private fn kv_status_of(bucket: String, info: StreamInfo) -> KvStatus {
+  let c = info.config
+  KvStatus(bucket, info.state.messages, c.max_msgs_per_subject, c.max_age_ms, info.state.bytes, c.storage, c.replicas, c.compression == stream_settings.S2, c.metadata, c.subject_delete_marker_ttl_ms)
+}
+
+// What a stored message did to its key. The server leaves markers of its own
+// (2.11+), saying why the last value went: its age, a purge, a removal.
+private fn operation_of(headers: Map[String, List[String]]) -> Operation {
+  match first_header(headers, "KV-Operation") ?? "" {
+    "DEL" -> return Deleted
+    "PURGE" -> return Purged
+    _ -> {}
+  }
+  match first_header(headers, "Nats-Marker-Reason") ?? "" {
+    "MaxAge", "Purge" -> Purged
+    "Remove" -> Deleted
+    _ -> Put
+  }
+}
+
+// Is a marker made at `when`, on the server's clock, older than `older_ms`?
+// That clock can be ahead of this computer's: with 0 every marker is.
+private fn is_old(when: Int, now: Int, older_ms: Int) -> Bool {
+  older_ms <= 0 or when < now - older_ms
+}

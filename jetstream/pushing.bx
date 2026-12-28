@@ -1,0 +1,95 @@
+/*
+  Push consumers: the server sends as messages come.
+*/
+
+import jetstream.contexts.{JetStream}
+import messages.messages.{Msg}
+import messages.subscriptions.{Sub}
+
+type Push {
+  messages: Channel[Msg]
+  // Why it stopped (unsubscribed, the connection closed).
+  ended: Channel[String]
+  // The latest problem seen while it goes on ("no heartbeat in ... ms").
+  alerts: Channel[String]
+  sub: Sub
+
+  fn next(self) -> Msg? {
+    self.messages.receive()
+  }
+
+  fn next_within(self, ms: Int) -> Msg? {
+    self.messages.receive_within(ms).value()
+  }
+
+  fn stop(self) {
+    self.sub.unsubscribe() catch e {}
+  }
+}
+
+extend JetStream {
+  /*
+    A push consumer's messages: JetStream sends them to the consumer's
+    deliver subject, shared by the clients of its deliver group. Flow
+    control is answered and heartbeats are checked here: `alerts` says
+    when they stop coming (the consumer may be gone).
+  */
+  fn push_consume(self, stream: String, consumer: String) -> Push! {
+    let info = self.consumer_info(stream, consumer)?
+    let subject = info.config.deliver_subject
+    if subject == "" {
+      return Invalid("nats: {consumer} is a pull consumer: use fetch or consume")
+    }
+    let sub = self.conn.queue_subscribe(subject, info.config.deliver_group)?
+    let out: Channel[Msg] = channel(256)
+    let ended: Channel[String] = channel(1)
+    let alerts: Channel[String] = channel(1)
+    spawn push_pump(sub, info.config.idle_heartbeat_ms, out, ended, alerts)
+    Push(out, ended, alerts, sub)
+  }
+}
+
+// Passes a push consumer's messages on; answers flow control.
+private fn push_pump(sub: Sub, heartbeat_ms: Int, out: Channel[Msg], ended: Channel[String], alerts: Channel[String]) {
+  // Two heartbeats missed: something is wrong. Without heartbeats, wait
+  // as long as it takes.
+  let wait = if heartbeat_ms > 0 { heartbeat_ms * 2 } else { 3_600_000 }
+  var quiet = false
+  while true {
+    let got = sub.next_within(wait) catch e {
+      ended.send(e.message)
+      out.close()
+      return
+    }
+    match got {
+      none -> {
+        if heartbeat_ms > 0 and not quiet {
+          quiet = true
+          // Only the latest alert is kept.
+          let _old = alerts.receive_within(0).value()
+          alerts.send("nats: no heartbeat from the consumer in {wait} ms")
+        }
+      }
+      some(m) -> {
+        quiet = false
+        if m.status == 100 {
+          // Flow control asks for an answer; a heartbeat may carry a
+          // stalled flow control's subject.
+          if m.reply != "" {
+            m.respond("") catch e {}
+          }
+          match m.header_value("Nats-Consumer-Stalled") {
+            some(stalled) -> {
+              var resume = m
+              resume.reply = stalled
+              resume.respond("") catch e {}
+            }
+            none -> {}
+          }
+        } else if m.status == 0 {
+          out.send(m)
+        }
+      }
+    }
+  }
+}

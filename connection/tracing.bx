@@ -1,0 +1,94 @@
+/*
+  What observe (or any tracer) hears of publishes and requests.
+*/
+
+import connection.connections.{Conn}
+import connection.failures.{as_error, wait_string}
+import messages.messages.{Msg}
+import messages.subjects.{check_subject}
+import connection.{owner}
+
+/*
+  Reports each operation, with OpenTelemetry's attribute names: `start`
+  gets name/value pairs (messaging.system, messaging.operation.name,
+  messaging.destination.name) and returns a token; `end` gets the token,
+  and error.type and error.message if it failed. The observe package
+  makes spans of them.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+// A request on its way.
+type Asked {
+  token: String
+  reply: Channel[Msg!]
+  sent: Channel[String!]
+}
+
+// The first half of a request: it's on its way, after everything this
+// process sent before. `answered` waits for the rest.
+fn asked_of(c: Conn, m: Msg, ms: Int) -> Asked! {
+  check_subject(m.subject, false)?
+  if ms <= 0 {
+    return Invalid("nats: a request waits at least 1 ms, got {ms}")
+  }
+  let token = trace_start(c, "request", m.subject)
+  let reply: Channel[Msg!] = channel()
+  let sent: Channel[String!] = channel()
+  c.box.send(owner.Ask(m, reply, sent))
+  Asked(token, reply, sent)
+}
+
+fn answered(c: Conn, asked: Asked, m: Msg, ms: Int) -> Msg! {
+  let token = asked.token
+  let id = wait_string(c, asked.sent) catch e {
+    trace_end(c, token, e.message)
+    return e
+  }
+  match asked.reply.receive_within(ms).value() {
+    some(answer) -> {
+      let a = answer catch e {
+        trace_end(c, token, e.message)
+        return e
+      }
+      var out = a
+      out.conn = c
+      trace_end(c, token, "")
+      out
+    }
+    none -> {
+      c.box.send(owner.Forget(id))
+      trace_end(c, token, "timeout")
+      return as_error("Unavailable", "nats: no answer to the request on {m.subject} in {ms} ms", {"timeout": "yes"})
+    }
+  }
+}
+
+fn trace_start(c: Conn, op: String, subject: String) -> String {
+  match c.tracer {
+    none -> ""
+    some(t) -> {
+      let start = t.start
+      start(["messaging.system", "nats", "messaging.operation.name", op, "messaging.destination.name", subject])
+    }
+  }
+}
+
+fn trace_end(c: Conn, token: String, failure: String) {
+  match c.tracer {
+    none -> {}
+    some(t) -> {
+      var attrs: List[String] = []
+      if failure != "" {
+        attrs.push("error.type")
+        attrs.push("nats")
+        attrs.push("error.message")
+        attrs.push(failure)
+      }
+      let end = t.end
+      end(token, attrs)
+    }
+  }
+}

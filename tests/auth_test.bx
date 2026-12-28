@@ -7,6 +7,7 @@
 import crypto
 import fs
 import nats
+import connection.{addresses}
 
 let NKEY = "nats://127.0.0.1:24228"
 let JWT = "nats://127.0.0.1:24229"
@@ -105,15 +106,15 @@ fn test_missing_and_empty_files() {
 }
 
 fn test_settings_that_dont_go_together() {
-  match nats.parse_url("nats://h?creds=a&nkey_seed_file=b") {
+  match addresses.parse_url("nats://h?creds=a&nkey_seed_file=b") {
     ok(_) -> assert(false, "accepted")
     err(e) -> assert_eq(e.message, "nats: creds holds both the JWT and the seed: give it alone, or user_jwt_file with nkey_seed_file")
   }
-  match nats.parse_url("nats://h?creds=a&user_jwt_file=b") {
+  match addresses.parse_url("nats://h?creds=a&user_jwt_file=b") {
     ok(_) -> assert(false, "accepted")
     err(e) -> assert_eq(e.message, "nats: creds holds both the JWT and the seed: give it alone, or user_jwt_file with nkey_seed_file")
   }
-  match nats.parse_url("nats://h?user_jwt_file=b") {
+  match addresses.parse_url("nats://h?user_jwt_file=b") {
     ok(_) -> assert(false, "accepted")
     err(e) -> assert_eq(e.message, "nats: user_jwt_file needs nkey_seed_file, the seed that signs for it")
   }

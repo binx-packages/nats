@@ -1,0 +1,281 @@
+/*
+  A service: a program that answers requests on its endpoints.
+*/
+
+import time
+import connection.connections.{Conn}
+import messages.messages.{nuid}
+import messages.subjects.{check_subject, visible_subject}
+import messages.subscriptions.{Sub}
+import services.discovery.{EndpointInfo, EndpointStats, ServiceInfo, ServiceStats, discovery, info_json, ping_json, stats_json}
+import services.endpoints.{EndpointConfig, Request, endpoint, start_endpoint}
+
+// A service answers requests on its endpoints, as NATS's micro framework
+// does: several copies share the work (a queue group), and any client can
+// find them and ask how they're doing on $SRV.PING, $SRV.INFO and
+// $SRV.STATS (all services, those of a name, or one copy by its id).
+
+type ServiceConfig {
+  // Letters, digits, - and _.
+  name: String
+  // Semantic version: 1.0.0, 2.1.0-beta.1...
+  version: String
+  description: String
+  metadata: Map[String, String]
+  // The queue group endpoints join unless they say otherwise ("q").
+  queue_group: String
+}
+
+fn service(name: String, version: String) -> ServiceConfig {
+  ServiceConfig(name, version, "", {}, "q")
+}
+
+// What a service's process is asked.
+enum SvcCmd {
+  AddEp(info: EndpointInfo, sub: Sub)
+  Did(subject: String, ns: Int, error: String)
+  AskInfo(reply: Channel[ServiceInfo])
+  AskStats(reply: Channel[ServiceStats])
+  AskJson(verb: String, reply: Channel[String])
+  Reset
+  Stop(reply: Channel[Bool])
+  IsStopped(reply: Channel[Bool])
+}
+
+type Service {
+  conn: Conn
+  box: Channel[SvcCmd]
+  id: String
+  name: String
+  queue_group: String
+
+  // An endpoint on the subject of its name; `handler` answers each
+  // request, one at a time.
+  fn add_endpoint(self, name: String, handler: fn(Request)) -> ! {
+    self.add_endpoint_with(endpoint(name), handler)
+  }
+
+  fn add_endpoint_with(self, e: EndpointConfig, handler: fn(Request)) -> ! {
+    start_endpoint(self, "", self.queue_group, e, handler)
+  }
+
+  // Endpoints under a subject prefix: group "orders", endpoint "create"
+  // answers on orders.create.
+  fn add_group(self, prefix: String) -> ServiceGroup {
+    ServiceGroup(self, prefix, self.queue_group)
+  }
+
+  fn add_group_with_queue(self, prefix: String, queue: String) -> ServiceGroup {
+    ServiceGroup(self, prefix, queue)
+  }
+
+  fn info(self) -> ServiceInfo {
+    let reply: Channel[ServiceInfo] = channel(1)
+    self.box.send(AskInfo(reply))
+    reply.receive_within(5_000).value() ?? ServiceInfo(self.name, self.id, "", "", {}, [])
+  }
+
+  fn stats(self) -> ServiceStats {
+    let reply: Channel[ServiceStats] = channel(1)
+    self.box.send(AskStats(reply))
+    reply.receive_within(5_000).value() ?? ServiceStats(self.name, self.id, "", {}, "", [])
+  }
+
+  // Counters back to zero.
+  fn reset(self) {
+    self.box.send(Reset)
+  }
+
+  // Stops answering: requests already received are answered first.
+  fn stop(self) {
+    let reply: Channel[Bool] = channel(1)
+    self.box.send(Stop(reply))
+    let _done = reply.receive()
+  }
+
+  fn stopped(self) -> Bool {
+    let reply: Channel[Bool] = channel(1)
+    self.box.send(IsStopped(reply))
+    reply.receive_within(5_000).value() ?? true
+  }
+}
+
+type ServiceGroup {
+  service: Service
+  prefix: String
+  queue_group: String
+
+  fn add_endpoint(self, name: String, handler: fn(Request)) -> ! {
+    self.add_endpoint_with(endpoint(name), handler)
+  }
+
+  fn add_endpoint_with(self, e: EndpointConfig, handler: fn(Request)) -> ! {
+    start_endpoint(self.service, self.prefix, self.queue_group, e, handler)
+  }
+
+  fn add_group(self, prefix: String) -> ServiceGroup {
+    ServiceGroup(self.service, "{self.prefix}.{prefix}", self.queue_group)
+  }
+}
+
+// Starts a service: its discovery subjects answer at once.
+fn add_service(conn: Conn, cfg: ServiceConfig) -> Service! {
+  check_service_name("a service", cfg.name)?
+  if not is_semver(cfg.version) {
+    return Invalid("nats: a service version is a semantic version (like 1.0.0), got {visible_subject(cfg.version)}")
+  }
+  if cfg.queue_group != "" {
+    check_subject(cfg.queue_group, false)?
+  }
+  let id = nuid()
+  let box: Channel[SvcCmd] = channel()
+  var subs: List[Sub] = []
+  for verb in ["PING", "INFO", "STATS"] {
+    for subject in ["$SRV.{verb}", "$SRV.{verb}.{cfg.name}", "$SRV.{verb}.{cfg.name}.{id}"] {
+      let sub = conn.subscribe(subject) catch e {
+        drain_all(subs)
+        return e
+      }
+      subs.push(sub)
+      spawn discovery(sub, verb, box)
+    }
+  }
+  spawn service_owner(cfg, id, conn, subs, box)
+  conn.flush()?
+  Service(conn, box, id, cfg.name, cfg.queue_group)
+}
+
+// `what` with its article: "a service", "an endpoint".
+fn check_service_name(what: String, name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: {what} needs a name")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+    if not ok {
+      return Invalid("nats: {what}'s name has only letters, digits, - and _: {visible_subject(name)}")
+    }
+  }
+}
+
+private fn drain_all(subs: List[Sub]) {
+  for s in subs {
+    s.drain() catch e {}
+  }
+}
+
+// MAJOR.MINOR.PATCH, numbers without leading zeros, then an optional
+// -prerelease and +build of letters, digits, dots and dashes.
+private fn is_semver(v: String) -> Bool {
+  var core = v
+  let plus = v.find("+") ?? -1
+  if plus >= 0 {
+    if not ident_chars(v.slice(plus + 1, v.len())) {
+      return false
+    }
+    core = v.slice(0, plus)
+  }
+  let dash = core.find("-") ?? -1
+  if dash >= 0 {
+    if not ident_chars(core.slice(dash + 1, core.len())) {
+      return false
+    }
+    core = core.slice(0, dash)
+  }
+  let parts = core.split(".")
+  if parts.len() != 3 {
+    return false
+  }
+  for p in parts {
+    if p == "" or (p.len() > 1 and p.starts_with("0")) {
+      return false
+    }
+    for i in 0..p.len() {
+      if p.byte(i) < 48 or p.byte(i) > 57 {
+        return false
+      }
+    }
+  }
+  true
+}
+
+private fn ident_chars(s: String) -> Bool {
+  if s == "" or s.starts_with(".") or s.ends_with(".") or s.contains("..") {
+    return false
+  }
+  for i in 0..s.len() {
+    let b = s.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 46
+    if not ok {
+      return false
+    }
+  }
+  true
+}
+
+// The service's process: its endpoints and their counters.
+private fn service_owner(cfg: ServiceConfig, id: String, conn: Conn, discovery_subs: List[Sub], box: Channel[SvcCmd]) {
+  let started = time.now().iso()
+  var infos: List[EndpointInfo] = []
+  var stats: List[EndpointStats] = []
+  var subs = discovery_subs
+  var stopped = false
+  for cmd in box {
+    match cmd {
+      AddEp(info, sub) -> {
+        if stopped {
+          sub.unsubscribe() catch e {}
+        } else {
+          infos.push(info)
+          stats.push(EndpointStats(info.name, info.subject, info.queue_group, 0, 0, "", 0, 0))
+          subs.push(sub)
+        }
+      }
+      Did(subject, ns, error) -> {
+        var i = 0
+        while i < stats.len() {
+          if stats[i].subject == subject {
+            var s = stats[i]
+            s.requests += 1
+            s.processing_time_ns += ns
+            s.average_processing_time_ns = s.processing_time_ns / s.requests
+            if error != "" {
+              s.errors += 1
+              s.last_error = error
+            }
+            stats[i] = s
+          }
+          i += 1
+        }
+      }
+      AskInfo(reply) -> reply.send(ServiceInfo(cfg.name, id, cfg.version, cfg.description, cfg.metadata, infos))
+      AskStats(reply) -> reply.send(ServiceStats(cfg.name, id, cfg.version, cfg.metadata, started, stats))
+      AskJson(verb, reply) -> {
+        let info = ServiceInfo(cfg.name, id, cfg.version, cfg.description, cfg.metadata, infos)
+        let text = match verb {
+          "PING" -> ping_json(info)
+          "INFO" -> info_json(info)
+          _ -> stats_json(ServiceStats(cfg.name, id, cfg.version, cfg.metadata, started, stats))
+        }
+        reply.send(text)
+      }
+      Reset -> {
+        var fresh: List[EndpointStats] = []
+        for s in stats {
+          fresh.push(EndpointStats(s.name, s.subject, s.queue_group, 0, 0, "", 0, 0))
+        }
+        stats = fresh
+      }
+      Stop(reply) -> {
+        if not stopped {
+          stopped = true
+          // Requests already received are answered before it ends.
+          drain_all(subs)
+        }
+        reply.send(true)
+      }
+      IsStopped(reply) -> reply.send(stopped)
+    }
+  }
+}

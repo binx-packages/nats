@@ -1,0 +1,225 @@
+/*
+  Opening a connection: the servers tried, TLS, and the first words said.
+*/
+
+import json
+import math
+import net
+import time
+import tls
+import connection.addresses.{Config, Server, unquote}
+import connection.connections.{Conn}
+import connection.events.{Info}
+import connection.failures.{server_error}
+import connection.links.{Link}
+import connection.owner.{Cmd, In, run}
+import connection.websockets.{ms_until, web_link}
+import connection.wire.{parse}
+import login.credentials.{identity}
+
+// A connection open and logged in, before its process starts.
+type Linked {
+  link: Link
+  info: Info
+  rest: Bytes
+}
+
+fn open(cfg: Config) -> Conn! {
+  var servers = cfg.servers
+  if cfg.randomize {
+    servers = shuffled(servers)
+  }
+  var last = "no server"
+  var failure: Error? = none
+  var round = 0
+  while true {
+    for s in servers {
+      match link_up(cfg, s) {
+        ok(l) -> {
+          let box: Channel[Cmd] = channel()
+          spawn run(box, cfg, servers, l, s)
+          return Conn(box, l.info, cfg.inbox_prefix, cfg.timeout, none)
+        }
+        err(e) -> {
+          // A login refused, or a setting that can't work, is the same
+          // everywhere: no use trying the other servers.
+          match e.kind {
+            Unauthorized -> return e
+            Invalid -> return e
+            _ -> {
+              last = e.message
+              failure = e
+            }
+          }
+        }
+      }
+    }
+    round += 1
+    if not cfg.retry_on_failed_connect or (cfg.max_reconnects >= 0 and round > cfg.max_reconnects) {
+      // One server: what went wrong with it, as it is.
+      if servers.len() == 1 {
+        match failure {
+          some(e) -> return e
+          none -> {}
+        }
+      }
+      return Unavailable("nats: none of the {servers.len()} servers could be reached; the last said: {last}")
+    }
+    time.sleep(cfg.reconnect_wait)
+  }
+}
+
+private fn shuffled(list: List[Server]) -> List[Server] {
+  var out = list
+  var i = out.len() - 1
+  while i > 0 {
+    let j = math.random_int(0, i)
+    let t = out[i]
+    out[i] = out[j]
+    out[j] = t
+    i -= 1
+  }
+  out
+}
+
+// Connects to one server, with TLS when asked, and logs in.
+fn link_up(cfg: Config, s: Server) -> Linked! {
+  let deadline = time.now_ms() + cfg.connect_timeout
+  let tcp = net.connect_within(s.host, s.port, cfg.connect_timeout) catch e {
+    return Unavailable("nats: {e.message}")
+  }
+  var link = links.Plain(tcp)
+  if s.web {
+    var raw = websockets.RawPlain(tcp)
+    if s.secure {
+      match upgrade(cfg, tcp, s, deadline)? {
+        Secure(c) -> raw = websockets.RawSecure(c)
+        _ -> {}
+      }
+    }
+    link = web_link(raw, s, deadline) catch e {
+      raw.shut()
+      return e
+    }
+  } else if s.secure and cfg.tls_first {
+    link = upgrade(cfg, tcp, s, deadline)?
+  }
+  let l = hello(cfg, link, tcp, s, deadline) catch e {
+    link.shut()
+    return e
+  }
+  l
+}
+
+private fn upgrade(cfg: Config, tcp: net.Conn, s: Server, deadline: Int) -> Link! {
+  let c = tls.upgrade_using(tcp, s.host, tls.Client(cfg.ca, cfg.cert, cfg.key, []), deadline) catch e {
+    tcp.close()
+    return Unavailable("nats: TLS: {e.message}")
+  }
+  links.Secure(c)
+}
+
+// INFO from the server, TLS if either side wants it, CONNECT, then a
+// PING whose PONG says the login worked.
+private fn hello(cfg: Config, first: Link, tcp: net.Conn, s: Server, deadline: Int) -> Linked! {
+  var link = first
+  var buf = "".to_bytes()
+  var at = 0
+  let greeting = next_item(link, buf, at, deadline)?
+  buf = greeting.buf
+  at = greeting.at
+  let info = match greeting.item {
+    Hello(i, text) -> i
+    _ -> return Failed("nats: the server didn't start with INFO: is it a NATS server?")
+  }
+
+  // Over WebSocket, TLS is wss://'s, from the start.
+  let wants_tls = (info.tls_required ?? false) and not s.web
+  if (s.secure or wants_tls) and not cfg.tls_first and not s.web {
+    match link {
+      Plain(c) -> {
+        if not (info.tls_available ?? false) and not wants_tls {
+          return Unavailable("nats: the server doesn't offer TLS")
+        }
+        link = upgrade(cfg, c, s, deadline)?
+        // Nothing read before TLS counts after it.
+        buf = "".to_bytes()
+        at = 0
+      }
+      _ -> {}
+    }
+  }
+  if s.secure == false and wants_tls == false and cfg.cert != "" {
+    return Invalid("nats: a client certificate needs TLS: use tls://")
+  }
+
+  let _ = link.send(("CONNECT " + connect_json(cfg, info)? + "\r\nPING\r\n").to_bytes(), ms_until(deadline))
+  while true {
+    let r = next_item(link, buf, at, deadline)?
+    buf = r.buf
+    at = r.at
+    match r.item {
+      Pong -> return Linked(link, info, buf.slice(at, buf.len()))
+      Err(text) -> return server_error(unquote(text))
+      _ -> {}
+    }
+  }
+}
+
+type Next {
+  item: In
+  buf: Bytes
+  at: Int
+}
+
+// The next thing the server sent, while opening.
+private fn next_item(link: Link, start: Bytes, from: Int, deadline: Int) -> Next! {
+  var buf = start
+  var at = from
+  while true {
+    match parse(buf, at, 1_048_576)? {
+      some(p) -> return Next(p.item, buf, p.next)
+      none -> {}
+    }
+    let left = deadline - time.now_ms()
+    if left <= 0 {
+      return Unavailable("nats: the server didn't answer in time while connecting", {"timeout": "yes"})
+    }
+    let got = link.recv_within(left) catch e {
+      return Unavailable("nats: the server didn't answer in time while connecting", {"timeout": "yes"})
+    }
+    match got {
+      some(chunk) -> buf = buf + chunk
+      none -> return Unavailable("nats: the server closed the connection while connecting")
+    }
+  }
+}
+
+// CONNECT's options, as JSON.
+private fn connect_json(cfg: Config, info: Info) -> String! {
+  var fields = [
+    "\"verbose\":{cfg.verbose}",
+    "\"pedantic\":{cfg.pedantic}",
+    "\"tls_required\":{info.tls_required ?? false}",
+    "\"lang\":\"binx\"",
+    "\"version\":\"0.1.0\"",
+    "\"protocol\":1",
+    "\"echo\":{cfg.echo}",
+    "\"headers\":true",
+    "\"no_responders\":true",
+  ]
+  if cfg.name != "" {
+    fields.push("\"name\":{json.encode(cfg.name)}")
+  }
+  if cfg.user != "" {
+    fields.push("\"user\":{json.encode(cfg.user)}")
+    fields.push("\"pass\":{json.encode(cfg.password)}")
+  }
+  if cfg.token != "" {
+    fields.push("\"auth_token\":{json.encode(cfg.token)}")
+  }
+  for field in identity(cfg, info.nonce ?? "")? {
+    fields.push(field)
+  }
+  "\{" + fields.join(",") + "}"
+}

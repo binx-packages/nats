@@ -1,6 +1,7 @@
 // The key-value store against a real NATS server. Run with ./test.sh.
 
 import nats
+import keyvalue.{buckets}
 
 // ---------------------------------------------------------------- helpers
 
@@ -235,10 +236,10 @@ fn test_old_markers_are_purged() -> ! {
 // The server's clock can be a little ahead of this computer's: "all of them"
 // is all of them.
 fn test_markers_of_a_server_whose_clock_is_ahead() {
-  assert_eq(nats.is_old(1_000, 990, 0), true)
-  assert_eq(nats.is_old(1_000, 1_000, 0), true)
-  assert_eq(nats.is_old(1_000, 1_500, 600), false)
-  assert_eq(nats.is_old(1_000, 1_601, 600), true)
+  assert_eq(buckets.is_old(1_000, 990, 0), true)
+  assert_eq(buckets.is_old(1_000, 1_000, 0), true)
+  assert_eq(buckets.is_old(1_000, 1_500, 600), false)
+  assert_eq(buckets.is_old(1_000, 1_601, 600), true)
 }
 
 // ---------------------------------------------------------------- watching

@@ -1,0 +1,56 @@
+/*
+  The way to a server: TCP, TLS or WebSocket, the same for whoever uses
+  it.
+*/
+
+import net
+import tls
+import connection.websockets.{Frames, Raw}
+
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  // WebSocket, over either: NATS's bytes travel in frames.
+  Web(raw: Raw, frames: Frames)
+
+  // When the server didn't take all of `data` within `ms`, the connection
+  // is closed (half a message can't be followed by another), and the reader
+  // says it's lost.
+  fn send(self, data: Bytes, ms: Int) -> Bool {
+    let sent = match self {
+      Plain(c) -> c.write_bytes_within(data, ms)
+      Secure(c) -> c.write_bytes_within(data, ms)
+      Web(raw, f) -> raw.send(f.outgoing(data), ms)
+    }
+    sent catch late {
+      self.shut()
+      false
+    }
+  }
+
+  // The next bytes; none when the connection ended.
+  fn recv(self) -> Bytes? {
+    match self {
+      Plain(c) -> c.read_bytes()
+      Secure(c) -> c.read_bytes()
+      Web(raw, f) -> f.next(raw, -1) ?? none
+    }
+  }
+
+  // The same within `ms`: a failure when nothing came in time.
+  fn recv_within(self, ms: Int) -> Bytes?! {
+    match self {
+      Plain(c) -> c.read_bytes_within(ms)
+      Secure(c) -> c.read_bytes_within(ms)
+      Web(raw, f) -> f.next(raw, ms)
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Web(raw, f) -> raw.shut()
+    }
+  }
+}

@@ -1,0 +1,203 @@
+/*
+  What the program asks of the process that owns the socket: publish,
+  flush, requests, subscriptions and their limits.
+*/
+
+import connection.failures.{as_error, closed_error}
+import connection.owner.{DOWN, DRAINS, OVER, Owner, PingWait, SubState, sub_line}
+import connection.wire.{Frame, pub_frame, too_big}
+import messages.messages.{Msg, nuid}
+import messages.subscriptions.{Item}
+
+extend Owner {
+  var fn publish(self, f: Frame, size: Int, reply: Channel[Bool!]) {
+    if self.state == OVER {
+      reply.send(closed_error(self.why))
+      return
+    }
+    // The server now may take less than the first one did.
+    too_big(f.total, self.info) catch e {
+      reply.send(e)
+      return
+    }
+    if self.state == DOWN {
+      if self.held_size + f.bytes.len() > self.cfg.reconnect_buffer {
+        reply.send(as_error("Unavailable", "nats: reconnecting, and the {self.cfg.reconnect_buffer} bytes kept meanwhile are full", {"reconnecting": "yes"}))
+        return
+      }
+      self.held.push(f.bytes)
+      self.held_size += f.bytes.len()
+    } else {
+      self.write(f.bytes)
+    }
+    self.stats.out_msgs += 1
+    self.stats.out_bytes += size
+    reply.send(true)
+  }
+
+  var fn flush(self, reply: Channel[Bool!]) {
+    if self.state == OVER {
+      reply.send(closed_error(self.why))
+      return
+    }
+    self.pings.push(PingWait(reply, []))
+    if self.state != DOWN {
+      self.write("PING\r\n".to_bytes())
+    }
+  }
+
+  var fn ask(self, m: Msg, reply: Channel[Msg!], sent: Channel[String!]) {
+    if self.state == OVER {
+      sent.send(closed_error(self.why))
+      return
+    }
+    if self.resp_prefix == "" {
+      self.resp_prefix = "{self.cfg.inbox_prefix}.{nuid()}"
+      self.resp_sid = self.next_sid
+      self.next_sid += 1
+      self.write("SUB {self.resp_prefix}.* {self.resp_sid}\r\n".to_bytes())
+    }
+    let id = nuid()
+    var out = m
+    out.reply = "{self.resp_prefix}.{id}"
+    let frame = pub_frame(out, self.info) catch e {
+      sent.send(e)
+      return
+    }
+    self.answers[id] = reply
+    sent.send(id)
+    self.publish(frame, m.data.len(), channel())
+  }
+
+  var fn subscribe(self, subject: String, queue: String, inbox: Channel[Item], reply: Channel[Int!]) {
+    if self.state == OVER {
+      reply.send(closed_error(self.why))
+      return
+    }
+    if self.state == DRAINS {
+      reply.send(as_error("Unavailable", "nats: the connection is draining: no new subscriptions", {"draining": "yes"}))
+      return
+    }
+    let sid = self.next_sid
+    self.next_sid += 1
+    self.subs[sid] = SubState(subject, queue, inbox, 0, 0, 0, 0, self.cfg.pending_msgs, self.cfg.pending_bytes, 0, false, [], false)
+    self.write(sub_line(subject, queue, sid))
+    reply.send(sid)
+  }
+
+  var fn unsub(self, sid: Int, max: Int, reply: Channel[Bool!]) {
+    match self.subs[sid] {
+      none -> reply.send(as_error("Invalid", "nats: the subscription has ended", {}))
+      some(s) -> {
+        if max > 0 {
+          var x = s
+          x.max = max
+          self.subs[sid] = x
+          if x.delivered >= max {
+            self.end_sub(sid, "auto-unsubscribed after {max} messages")
+          } else {
+            self.write("UNSUB {sid} {max}\r\n".to_bytes())
+          }
+        } else {
+          self.write("UNSUB {sid}\r\n".to_bytes())
+          self.end_sub(sid, "unsubscribed")
+        }
+        reply.send(true)
+      }
+    }
+  }
+
+  var fn drain_sub(self, sid: Int, reply: Channel[Bool!]) {
+    match self.subs[sid] {
+      none -> reply.send(as_error("Invalid", "nats: the subscription has ended", {}))
+      some(s) -> {
+        var x = s
+        x.draining.push(reply)
+        self.subs[sid] = x
+        if x.draining.len() == 1 {
+          self.write("UNSUB {sid}\r\n".to_bytes())
+          // Every message the server sent before the UNSUB comes before
+          // the answer to this ping.
+          self.pings.push(PingWait(none, [sid]))
+          if self.state != DOWN {
+            self.write("PING\r\n".to_bytes())
+          }
+        }
+      }
+    }
+  }
+
+  var fn limits(self, sid: Int, msgs: Int, bytes: Int, reply: Channel[Bool!]) {
+    match self.subs[sid] {
+      none -> reply.send(as_error("Invalid", "nats: the subscription has ended", {}))
+      some(s) -> {
+        var x = s
+        x.limit_msgs = msgs
+        x.limit_bytes = bytes
+        self.subs[sid] = x
+        reply.send(true)
+      }
+    }
+  }
+
+  // A subscription's process gave a message to the program.
+  var fn taken(self, sid: Int, size: Int) {
+    match self.subs[sid] {
+      some(s) -> {
+        var x = s
+        x.pending_msgs -= 1
+        x.pending_bytes -= size
+        if x.slow and x.pending_msgs < x.limit_msgs and x.pending_bytes < x.limit_bytes {
+          x.slow = false
+        }
+        self.subs[sid] = x
+      }
+      none -> {}
+    }
+  }
+
+  // A subscription's process ended: the server stops sending to it.
+  var fn gone(self, sid: Int) {
+    match self.subs[sid] {
+      some(s) -> {
+        if not s.closing {
+          self.write("UNSUB {sid}\r\n".to_bytes())
+        }
+        self.subs.remove(sid)
+      }
+      none -> {}
+    }
+    self.check_drained()
+  }
+
+  // Ends a subscription the connection drains: it stays until its
+  // messages have been read (its process ends).
+  var fn close_sub(self, sid: Int) {
+    match self.subs[sid] {
+      some(s) -> {
+        var x = s
+        x.closing = true
+        x.inbox.send(subscriptions.End("drained"))
+        for r in x.draining {
+          r.send(true)
+        }
+        x.draining = []
+        self.subs[sid] = x
+      }
+      none -> {}
+    }
+  }
+
+  var fn end_sub(self, sid: Int, why: String) {
+    match self.subs[sid] {
+      some(s) -> {
+        s.inbox.send(subscriptions.End(why))
+        for r in s.draining {
+          r.send(true)
+        }
+        self.subs.remove(sid)
+      }
+      none -> {}
+    }
+  }
+}

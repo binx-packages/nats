@@ -1,0 +1,126 @@
+/*
+  A bucket's settings, as the stream that holds it, and which names are
+  allowed.
+*/
+
+import jetstream.stream_settings.{Placement, Republish, Storage, StreamConfig, StreamSource, stream}
+import messages.subjects.{visible_subject}
+
+// A bucket of keys and values, kept in a stream named KV_<bucket>: each
+// key is a subject ($KV.<bucket>.<key>), each change a message, and its
+// sequence is the key's revision. Deleting leaves a marker, so watchers
+// see it.
+
+type KvConfig {
+  bucket: String
+  description: String
+  // -1: no limit.
+  max_value_size: Int
+  // How many values each key keeps (1 to 64).
+  history: Int
+  // How long a value is kept (0: forever).
+  ttl_ms: Int
+  max_bytes: Int
+  storage: Storage
+  replicas: Int
+  placement: Placement
+  republish: Republish?
+  mirror: StreamSource?
+  sources: List[StreamSource]
+  compression: Bool
+  metadata: Map[String, String]
+  // Keys removed by their TTL leave a marker for this long (servers 2.11+).
+  limit_marker_ttl_ms: Int
+}
+
+// A bucket's settings: one value per key, on disk, no limits.
+fn key_value_config(bucket: String) -> KvConfig {
+  KvConfig(bucket, "", -1, 1, 0, -1, stream_settings.File, 1, Placement("", []), none, none, [], false, {}, 0)
+}
+
+fn check_bucket(name: String) -> ! {
+  if name == "" {
+    return Invalid("nats: a bucket needs a name")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95
+    if not ok {
+      return Invalid("nats: a bucket name has only letters, digits, - and _: {visible_subject(name)}")
+    }
+  }
+}
+
+// Letters, digits and - / _ = . (not first or last, never two dots in a
+// row); `pattern` also allows the wildcards * and >.
+fn check_key(key: String, pattern: Bool) -> ! {
+  if key == "" or key.starts_with(".") or key.ends_with(".") or key.contains("..") {
+    return Invalid("nats: a key can't be empty, start or end with a dot, or have two dots in a row: {visible_subject(key)}")
+  }
+  for i in 0..key.len() {
+    let b = key.byte(i)
+    let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 47 or b == 95 or b == 61 or b == 46 or (pattern and (b == 42 or b == 62))
+    if not ok {
+      return Invalid("nats: a key has only letters, digits and - / _ = .: {visible_subject(key)}")
+    }
+  }
+}
+
+fn kv_stream(c: KvConfig) -> StreamConfig! {
+  check_bucket(c.bucket)?
+  if c.history < 1 or c.history > 64 {
+    return Invalid("nats: a bucket keeps 1 to 64 values per key, not {c.history}")
+  }
+  var s = stream("KV_{c.bucket}", ["$KV.{c.bucket}.>"])
+  s.description = c.description
+  s.max_msgs_per_subject = c.history
+  s.max_bytes = c.max_bytes
+  s.max_age_ms = c.ttl_ms
+  s.max_msg_size = c.max_value_size
+  s.storage = c.storage
+  s.replicas = c.replicas
+  s.placement = c.placement
+  s.republish = c.republish
+  s.allow_rollup = true
+  s.deny_delete = true
+  s.discard = stream_settings.DiscardNew
+  s.allow_direct = true
+  s.metadata = c.metadata
+  if c.compression {
+    s.compression = stream_settings.S2
+  }
+  // Duplicates aren't a concern for a bucket: a short window, never longer
+  // than its values live.
+  s.duplicate_window_ms = 120_000
+  if c.ttl_ms > 0 and c.ttl_ms < 120_000 {
+    s.duplicate_window_ms = c.ttl_ms
+  }
+  if c.limit_marker_ttl_ms > 0 {
+    s.allow_msg_ttl = true
+    s.subject_delete_marker_ttl_ms = c.limit_marker_ttl_ms
+  }
+  match c.mirror {
+    some(m) -> {
+      var copy = m
+      if not copy.name.starts_with("KV_") {
+        copy.name = "KV_{copy.name}"
+      }
+      s.mirror = copy
+      s.mirror_direct = true
+      s.subjects = []
+    }
+    none -> {}
+  }
+  if c.sources.len() > 0 {
+    var sources: List[StreamSource] = []
+    for src in c.sources {
+      var copy = src
+      if not copy.name.starts_with("KV_") {
+        copy.name = "KV_{copy.name}"
+      }
+      sources.push(copy)
+    }
+    s.sources = sources
+  }
+  s
+}

@@ -1,0 +1,114 @@
+/*
+  An endpoint: a subject, its handler, and the requests it answers.
+*/
+
+import time
+import messages.messages.{Msg, msg_bytes}
+import messages.subjects.{check_subject}
+import messages.subscriptions.{Sub}
+import services.discovery.{EndpointInfo}
+import services.services.{Service, SvcCmd, check_service_name}
+
+type EndpointConfig {
+  name: String
+  // "" for the name itself.
+  subject: String
+  // "" for the service's (or group's) queue group.
+  queue_group: String
+  // Every copy gets every request: no queue group at all.
+  no_queue: Bool
+  metadata: Map[String, String]
+}
+
+fn endpoint(name: String) -> EndpointConfig {
+  EndpointConfig(name, "", "", false, {})
+}
+
+// A request to an endpoint.
+type Request {
+  msg: Msg
+  // Errors answered, for the endpoint's statistics.
+  errors: Channel[String]
+
+  fn subject(self) -> String {
+    self.msg.subject
+  }
+
+  fn data(self) -> Bytes {
+    self.msg.data
+  }
+
+  fn text(self) -> String {
+    self.msg.text()
+  }
+
+  fn header_value(self, name: String) -> String? {
+    self.msg.header_value(name)
+  }
+
+  fn headers(self) -> Map[String, List[String]] {
+    self.msg.headers
+  }
+
+  fn respond(self, text: String) -> ! {
+    self.msg.respond(text)
+  }
+
+  fn respond_bytes(self, data: Bytes) -> ! {
+    self.msg.respond_bytes(data)
+  }
+
+  // An answer with headers of its own.
+  fn respond_msg(self, m: Msg) -> ! {
+    self.msg.respond_msg(m)
+  }
+
+  // Answers with an error: its code and description in the headers
+  // Nats-Service-Error-Code and Nats-Service-Error.
+  fn error(self, code: String, description: String) -> ! {
+    self.error_with(code, description, "".to_bytes())
+  }
+
+  fn error_with(self, code: String, description: String, data: Bytes) -> ! {
+    if code == "" or description == "" {
+      return Invalid("nats: a service error needs a code and a description")
+    }
+    self.errors.send("{code}:{description}")
+    self.msg.respond_msg(msg_bytes("", data).set_header("Nats-Service-Error", description).set_header("Nats-Service-Error-Code", code))
+  }
+}
+
+fn start_endpoint(svc: Service, prefix: String, group_queue: String, e: EndpointConfig, handler: fn(Request)) -> ! {
+  check_service_name("an endpoint", e.name)?
+  var subject = if e.subject == "" { e.name } else { e.subject }
+  if prefix != "" {
+    subject = "{prefix}.{subject}"
+  }
+  check_subject(subject, true)?
+  var queue = if e.queue_group == "" { group_queue } else { e.queue_group }
+  if e.no_queue {
+    queue = ""
+  }
+  let sub = if queue == "" { svc.conn.subscribe(subject)? } else { svc.conn.queue_subscribe(subject, queue)? }
+  svc.box.send(services.AddEp(EndpointInfo(e.name, subject, queue, e.metadata), sub))
+  spawn serve_endpoint(subject, sub, handler, svc.box)
+  // Ready when it returns: the server has the subscription.
+  svc.conn.flush()?
+}
+
+// An endpoint's process: one request at a time, timed.
+private fn serve_endpoint(subject: String, sub: Sub, handler: fn(Request), box: Channel[SvcCmd]) {
+  let errors: Channel[String] = channel()
+  for m in sub.messages {
+    let started = time.now()
+    handler(Request(m, errors))
+    var last = ""
+    while true {
+      match errors.receive_within(0).value() {
+        some(err) -> last = err
+        none -> break
+      }
+    }
+    box.send(services.Did(subject, started.since().ns, last))
+  }
+}

@@ -1,0 +1,71 @@
+/*
+  What the server refuses, as failures of the kind that fits, and waiting
+  for the owner's answer.
+*/
+
+import connection.connections.{Conn}
+
+fn as_error(kind: String, message: String, fields: Map[String, String]) -> Error {
+  var out: Error? = none
+  raise_kind(kind, message, fields) catch e { out = e }
+  out ?? panic("nats: a failure that wasn't")
+}
+
+private fn raise_kind(kind: String, message: String, fields: Map[String, String]) -> ! {
+  match kind {
+    "Invalid" -> Invalid(message, fields)
+    "Forbidden" -> Forbidden(message, fields)
+    "Unauthorized" -> Unauthorized(message, fields)
+    "Failed" -> Failed(message, fields)
+    "NotFound" -> NotFound(message, fields)
+    "Conflict" -> Conflict(message, fields)
+    _ -> Unavailable(message, fields)
+  }
+}
+
+// What a server's -ERR means.
+fn server_error(text: String) -> Error {
+  let lower = text.lower()
+  if lower.contains("authorization violation") or lower.contains("authentication") or lower.contains("user authentication") {
+    return as_error("Unauthorized", "nats: {text}", {"server": text})
+  }
+  if lower.contains("permissions violation") {
+    return as_error("Forbidden", "nats: {text}", {"server": text})
+  }
+  if lower.contains("maximum payload") or lower.contains("invalid") or lower.contains("unknown protocol") {
+    return as_error("Invalid", "nats: {text}", {"server": text})
+  }
+  as_error("Failed", "nats: {text}", {"server": text})
+}
+
+fn closed_error(why: String) -> Error {
+  as_error("Unavailable", "nats: the connection is closed: {why}", {"closed": "yes"})
+}
+
+fn wait_bool(conn: Conn, box: Channel[Bool!]) -> Bool! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> return late(conn)
+  }
+}
+
+fn wait_int(conn: Conn, box: Channel[Int!]) -> Int! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> return late(conn)
+  }
+}
+
+fn wait_string(conn: Conn, box: Channel[String!]) -> String! {
+  let got = if conn.timeout_ms > 0 { box.receive_within(conn.timeout_ms).value() } else { box.receive() }
+  match got {
+    some(r) -> r
+    none -> return late(conn)
+  }
+}
+
+private fn late(conn: Conn) -> Error {
+  as_error("Unavailable", "nats: no answer in {conn.timeout_ms} ms", {"timeout": "yes"})
+}

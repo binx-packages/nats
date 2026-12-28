@@ -1,0 +1,425 @@
+/*
+  Streams: made, changed, listed, purged, and what the server says of
+  them.
+*/
+
+import json
+import jetstream.api.{api, check_name, obj}
+import jetstream.contexts.{JetStream}
+import jetstream.stream_settings.{Compression, Discard, Placement, Republish, Retention, Storage, StreamConfig, StreamSource, SubjectTransform, ms_of, stream_json}
+
+type WireSubjectState {
+  subjects: Map[String, Int]?
+}
+
+type WireSubjects {
+  total: Int?
+  state: WireSubjectState
+}
+
+// ------------------------------------------------ what the server says about a stream
+
+type WireExternal {
+  api: String?
+  deliver: String?
+}
+
+type WireSource {
+  name: String
+  opt_start_seq: Int?
+  opt_start_time: String?
+  filter_subject: String?
+  external: WireExternal?
+}
+
+type WirePlacement {
+  cluster: String?
+  tags: List[String]?
+}
+
+type WireRepublish {
+  src: String?
+  dest: String?
+  headers_only: Bool?
+}
+
+type WireTransform {
+  src: String?
+  dest: String?
+}
+
+type WireLimits {
+  inactive_threshold: Int?
+  max_ack_pending: Int?
+}
+
+type WireStreamConfig {
+  name: String
+  description: String?
+  subjects: List[String]?
+  retention: Retention?
+  max_consumers: Int?
+  max_msgs: Int?
+  max_bytes: Int?
+  max_age: Int?
+  max_msgs_per_subject: Int?
+  max_msg_size: Int?
+  discard: Discard?
+  discard_new_per_subject: Bool?
+  storage: Storage?
+  num_replicas: Int?
+  no_ack: Bool?
+  duplicate_window: Int?
+  placement: WirePlacement?
+  mirror: WireSource?
+  sources: List[WireSource]?
+  sealed: Bool?
+  deny_delete: Bool?
+  deny_purge: Bool?
+  allow_rollup_hdrs: Bool?
+  allow_direct: Bool?
+  mirror_direct: Bool?
+  compression: Compression?
+  first_seq: Int?
+  republish: WireRepublish?
+  subject_transform: WireTransform?
+  consumer_limits: WireLimits?
+  metadata: Map[String, String]?
+  allow_msg_ttl: Bool?
+  subject_delete_marker_ttl: Int?
+  allow_atomic: Bool?
+  allow_msg_counter: Bool?
+  allow_msg_schedules: Bool?
+}
+
+type WireStreamState {
+  messages: Int
+  bytes: Int
+  first_seq: Int
+  first_ts: String?
+  last_seq: Int
+  last_ts: String?
+  num_subjects: Int?
+  num_deleted: Int?
+  consumer_count: Int?
+}
+
+type WirePeer {
+  name: String
+  current: Bool?
+  offline: Bool?
+  active: Int?
+  lag: Int?
+}
+
+type WireCluster {
+  name: String?
+  leader: String?
+  replicas: List[WirePeer]?
+}
+
+type WireSourceInfo {
+  name: String
+  lag: Int?
+  active: Int?
+}
+
+type WireStreamInfo {
+  config: WireStreamConfig
+  created: String?
+  state: WireStreamState
+  cluster: WireCluster?
+  mirror: WireSourceInfo?
+  sources: List[WireSourceInfo]?
+}
+
+type StreamState {
+  messages: Int
+  bytes: Int
+  first_seq: Int
+  // RFC 3339.
+  first_time: String
+  last_seq: Int
+  last_time: String
+  // How many different subjects, and how many messages were deleted
+  // between the first and the last.
+  subjects: Int
+  deleted: Int
+  consumers: Int
+}
+
+type PeerInfo {
+  name: String
+  current: Bool
+  offline: Bool
+  // Since it was last heard from.
+  active_ms: Int
+  // How many operations it is behind.
+  lag: Int
+}
+
+type ClusterInfo {
+  name: String
+  leader: String
+  replicas: List[PeerInfo]
+}
+
+// A mirror's or a source's progress.
+type SourceInfo {
+  name: String
+  lag: Int
+  active_ms: Int
+}
+
+type StreamInfo {
+  config: StreamConfig
+  created: String
+  state: StreamState
+  cluster: ClusterInfo
+  mirror: SourceInfo?
+  sources: List[SourceInfo]
+}
+
+// ------------------------------------------------ lists, a page at a time
+
+type WireNames {
+  total: Int
+  offset: Int?
+  limit: Int?
+  streams: List[String]?
+  consumers: List[String]?
+}
+
+type WireStreamList {
+  total: Int
+  offset: Int?
+  limit: Int?
+  streams: List[WireStreamInfo]?
+}
+
+type WirePurge {
+  success: Bool?
+  purged: Int?
+}
+
+type WireSuccess {
+  success: Bool?
+}
+
+extend JetStream {
+  // Creates a stream. Already there with the same settings: its
+  // information; with other settings: Conflict.
+  fn add_stream(self, cfg: StreamConfig) -> StreamInfo! {
+    check_name("stream", cfg.name)?
+    stream_info_of(api(self, "STREAM.CREATE.{cfg.name}", stream_json(cfg))?)
+  }
+
+  // Changes a stream's settings (not all can change: the server says which).
+  fn update_stream(self, cfg: StreamConfig) -> StreamInfo! {
+    check_name("stream", cfg.name)?
+    stream_info_of(api(self, "STREAM.UPDATE.{cfg.name}", stream_json(cfg))?)
+  }
+
+  // Creates the stream, or changes it to these settings.
+  fn create_or_update_stream(self, cfg: StreamConfig) -> StreamInfo! {
+    self.update_stream(cfg) catch NotFound {
+      return self.add_stream(cfg)
+    }
+  }
+
+  // Removes a stream, its messages and its consumers.
+  fn delete_stream(self, name: String) -> ! {
+    check_name("stream", name)?
+    let _r = api(self, "STREAM.DELETE.{name}", "")?
+  }
+
+  fn stream_info(self, name: String) -> StreamInfo! {
+    check_name("stream", name)?
+    stream_info_of(api(self, "STREAM.INFO.{name}", "")?)
+  }
+
+  // How many messages each subject matching `filter` has in the stream.
+  fn stream_subjects(self, name: String, filter: String) -> Map[String, Int]! {
+    check_name("stream", name)?
+    var out: Map[String, Int] = {}
+    var offset = 0
+    while true {
+      let body = obj().text("subjects_filter", filter).int("offset", offset).done()
+      let text = api(self, "STREAM.INFO.{name}", body)?
+      let page: WireSubjects? = json.decode(text)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent subjects this client can't read")
+      }
+      let counts = p.state.subjects ?? {}
+      for k in counts.keys() {
+        out[k] = counts[k] ?? 0
+      }
+      offset += counts.len()
+      if counts.len() == 0 or offset >= (p.total ?? 0) {
+        return out
+      }
+    }
+  }
+
+  // Every stream's name, or those storing `subject` ("" for all).
+  fn stream_names(self, subject: String) -> List[String]! {
+    var out: List[String] = []
+    while true {
+      let body = obj().int("offset", out.len()).text("subject", subject).done()
+      let page: WireNames? = json.decode(api(self, "STREAM.NAMES", body)?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent names this client can't read")
+      }
+      let names = p.streams ?? []
+      for n in names {
+        out.push(n)
+      }
+      if names.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  // Every stream, with its information.
+  fn streams(self) -> List[StreamInfo]! {
+    var out: List[StreamInfo] = []
+    while true {
+      let body = obj().int("offset", out.len()).done()
+      let page: WireStreamList? = json.decode(api(self, "STREAM.LIST", body)?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent a list this client can't read")
+      }
+      let infos = p.streams ?? []
+      for w in infos {
+        out.push(from_wire_info(w))
+      }
+      if infos.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  // Removes every message of a stream; how many went.
+  fn purge_stream(self, name: String) -> Int! {
+    self.purge(name, "", 0, 0)
+  }
+
+  // Removes messages: those on `subject` ("" for all), keeping the newest
+  // `keep` (0: none), or only those before sequence `before` (0: all).
+  fn purge(self, name: String, subject: String, keep: Int, before: Int) -> Int! {
+    check_name("stream", name)?
+    if keep > 0 and before > 0 {
+      return Invalid("nats: purge keeps the newest messages or removes those before a sequence, not both")
+    }
+    let body = obj().text("filter", subject).int("keep", keep).int("seq", before).done()
+    let r: WirePurge? = json.decode(api(self, "STREAM.PURGE.{name}", body)?)
+    (r ?? WirePurge(none, none)).purged ?? 0
+  }
+}
+
+private fn from_wire_source(w: WireSource) -> StreamSource {
+  let ext = w.external ?? WireExternal(none, none)
+  StreamSource(w.name, w.opt_start_seq ?? 0, w.opt_start_time ?? "", w.filter_subject ?? "", ext.api ?? "", ext.deliver ?? "")
+}
+
+private fn from_wire_stream(w: WireStreamConfig) -> StreamConfig {
+  let place = w.placement ?? WirePlacement(none, none)
+  let limits = w.consumer_limits ?? WireLimits(none, none)
+  var sources: List[StreamSource] = []
+  for s in w.sources ?? [] {
+    sources.push(from_wire_source(s))
+  }
+  var mirror: StreamSource? = none
+  match w.mirror {
+    some(m) -> mirror = from_wire_source(m)
+    none -> {}
+  }
+  var republish: Republish? = none
+  match w.republish {
+    some(r) -> republish = Republish(r.src ?? "", r.dest ?? "", r.headers_only ?? false)
+    none -> {}
+  }
+  var transform: SubjectTransform? = none
+  match w.subject_transform {
+    some(t) -> transform = SubjectTransform(t.src ?? "", t.dest ?? "")
+    none -> {}
+  }
+  StreamConfig(
+    name: w.name,
+    description: w.description ?? "",
+    subjects: w.subjects ?? [],
+    retention: w.retention ?? stream_settings.Limits,
+    max_consumers: w.max_consumers ?? -1,
+    max_msgs: w.max_msgs ?? -1,
+    max_bytes: w.max_bytes ?? -1,
+    max_age_ms: ms_of(w.max_age ?? 0),
+    max_msgs_per_subject: w.max_msgs_per_subject ?? -1,
+    max_msg_size: w.max_msg_size ?? -1,
+    discard: w.discard ?? stream_settings.DiscardOld,
+    discard_new_per_subject: w.discard_new_per_subject ?? false,
+    storage: w.storage ?? stream_settings.File,
+    replicas: w.num_replicas ?? 1,
+    no_ack: w.no_ack ?? false,
+    duplicate_window_ms: ms_of(w.duplicate_window ?? 0),
+    placement: Placement(place.cluster ?? "", place.tags ?? []),
+    mirror: mirror,
+    sources: sources,
+    sealed: w.sealed ?? false,
+    deny_delete: w.deny_delete ?? false,
+    deny_purge: w.deny_purge ?? false,
+    allow_rollup: w.allow_rollup_hdrs ?? false,
+    allow_direct: w.allow_direct ?? false,
+    mirror_direct: w.mirror_direct ?? false,
+    compression: w.compression ?? stream_settings.NoCompression,
+    first_seq: w.first_seq ?? 0,
+    republish: republish,
+    subject_transform: transform,
+    consumer_inactive_threshold_ms: ms_of(limits.inactive_threshold ?? 0),
+    consumer_max_ack_pending: limits.max_ack_pending ?? 0,
+    metadata: w.metadata ?? {},
+    allow_msg_ttl: w.allow_msg_ttl ?? false,
+    subject_delete_marker_ttl_ms: ms_of(w.subject_delete_marker_ttl ?? 0),
+    allow_atomic: w.allow_atomic ?? false,
+    allow_msg_counter: w.allow_msg_counter ?? false,
+    allow_msg_schedules: w.allow_msg_schedules ?? false,
+  )
+}
+
+fn from_wire_cluster(c: WireCluster?) -> ClusterInfo {
+  let w = c ?? WireCluster(none, none, none)
+  var peers: List[PeerInfo] = []
+  for p in w.replicas ?? [] {
+    peers.push(PeerInfo(p.name, p.current ?? false, p.offline ?? false, ms_of(p.active ?? 0), p.lag ?? 0))
+  }
+  ClusterInfo(w.name ?? "", w.leader ?? "", peers)
+}
+
+private fn from_wire_source_info(s: WireSourceInfo) -> SourceInfo {
+  SourceInfo(s.name, s.lag ?? 0, ms_of(s.active ?? 0))
+}
+
+private fn from_wire_info(w: WireStreamInfo) -> StreamInfo {
+  let st = w.state
+  let state = StreamState(st.messages, st.bytes, st.first_seq, st.first_ts ?? "", st.last_seq, st.last_ts ?? "", st.num_subjects ?? 0, st.num_deleted ?? 0, st.consumer_count ?? 0)
+  var mirror: SourceInfo? = none
+  match w.mirror {
+    some(m) -> mirror = from_wire_source_info(m)
+    none -> {}
+  }
+  var sources: List[SourceInfo] = []
+  for s in w.sources ?? [] {
+    sources.push(from_wire_source_info(s))
+  }
+  StreamInfo(from_wire_stream(w.config), w.created ?? "", state, from_wire_cluster(w.cluster), mirror, sources)
+}
+
+private fn stream_info_of(text: String) -> StreamInfo! {
+  let w: WireStreamInfo? = json.decode(text)
+  match w {
+    some(info) -> from_wire_info(info)
+    none -> return Failed("nats: JetStream sent stream information this client can't read")
+  }
+}

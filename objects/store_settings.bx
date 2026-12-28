@@ -1,0 +1,47 @@
+/*
+  An object store's settings, as the stream that holds it.
+*/
+
+import jetstream.stream_settings.{Placement, Storage, StreamConfig, stream}
+import keyvalue.bucket_settings.{check_bucket}
+
+fn object_stream(c: ObjectStoreConfig) -> StreamConfig! {
+  check_bucket(c.bucket)?
+  var s = stream("OBJ_{c.bucket}", ["$O.{c.bucket}.C.>", "$O.{c.bucket}.M.>"])
+  s.description = c.description
+  s.max_age_ms = c.ttl_ms
+  s.max_bytes = c.max_bytes
+  s.storage = c.storage
+  s.replicas = c.replicas
+  s.placement = c.placement
+  s.discard = stream_settings.DiscardNew
+  s.allow_rollup = true
+  s.allow_direct = true
+  s.metadata = c.metadata
+  if c.compression {
+    s.compression = stream_settings.S2
+  }
+  s
+}
+
+// Files of any size, kept in a stream named OBJ_<bucket>: each object's
+// data in chunks on $O.<bucket>.C.<id>, its description (size, SHA-256,
+// chunk count) on $O.<bucket>.M.<name in base64>. A new version replaces
+// the description, then the old chunks are removed.
+
+type ObjectStoreConfig {
+  bucket: String
+  description: String
+  ttl_ms: Int
+  // -1: no limit.
+  max_bytes: Int
+  storage: Storage
+  replicas: Int
+  placement: Placement
+  compression: Bool
+  metadata: Map[String, String]
+}
+
+fn object_store_config(bucket: String) -> ObjectStoreConfig {
+  ObjectStoreConfig(bucket, "", 0, -1, stream_settings.File, 1, Placement("", []), false, {})
+}

@@ -1,0 +1,296 @@
+/*
+  Consumers: made, changed, paused, listed, and what the server says of
+  them.
+*/
+
+import json
+import jetstream.api.{api, check_name, obj}
+import jetstream.consumer_settings.{AckPolicy, ConsumerConfig, DeliverPolicy, PriorityPolicy, ReplayPolicy, consumer_json}
+import jetstream.contexts.{JetStream}
+import jetstream.stream_settings.{ms_of}
+import jetstream.streams.{ClusterInfo, WireCluster, WireNames, from_wire_cluster}
+import messages.subjects.{check_subject}
+
+type WireConsumerConfig {
+  name: String?
+  durable_name: String?
+  description: String?
+  deliver_policy: DeliverPolicy?
+  opt_start_seq: Int?
+  opt_start_time: String?
+  ack_policy: AckPolicy?
+  ack_wait: Int?
+  max_deliver: Int?
+  backoff: List[Int]?
+  filter_subject: String?
+  filter_subjects: List[String]?
+  replay_policy: ReplayPolicy?
+  rate_limit_bps: Int?
+  sample_freq: String?
+  max_waiting: Int?
+  max_ack_pending: Int?
+  headers_only: Bool?
+  max_batch: Int?
+  max_expires: Int?
+  max_bytes: Int?
+  inactive_threshold: Int?
+  num_replicas: Int?
+  mem_storage: Bool?
+  metadata: Map[String, String]?
+  pause_until: String?
+  priority_groups: List[String]?
+  priority_policy: PriorityPolicy?
+  priority_timeout: Int?
+  deliver_subject: String?
+  deliver_group: String?
+  flow_control: Bool?
+  idle_heartbeat: Int?
+}
+
+type WireSequences {
+  consumer_seq: Int?
+  stream_seq: Int?
+  last_active: String?
+}
+
+type WireConsumerInfo {
+  stream_name: String
+  name: String
+  created: String?
+  config: WireConsumerConfig
+  delivered: WireSequences?
+  ack_floor: WireSequences?
+  num_ack_pending: Int?
+  num_redelivered: Int?
+  num_waiting: Int?
+  num_pending: Int?
+  cluster: WireCluster?
+  push_bound: Bool?
+  paused: Bool?
+  pause_remaining: Int?
+}
+
+// How far a consumer got: the last message sent (delivered), or the last
+// below which everything was acknowledged (ack floor).
+type Sequences {
+  consumer_seq: Int
+  stream_seq: Int
+  // RFC 3339; "" if never.
+  last_active: String
+}
+
+type ConsumerInfo {
+  stream: String
+  name: String
+  created: String
+  config: ConsumerConfig
+  delivered: Sequences
+  ack_floor: Sequences
+  // Sent, waiting for an ack.
+  ack_pending: Int
+  redelivered: Int
+  // Pull requests waiting.
+  waiting: Int
+  // Messages not sent yet.
+  pending: Int
+  cluster: ClusterInfo
+  // A push consumer someone is reading.
+  push_bound: Bool
+  paused: Bool
+  pause_remaining_ms: Int
+}
+
+type WireConsumerList {
+  total: Int
+  consumers: List[WireConsumerInfo]?
+}
+
+type WirePause {
+  paused: Bool?
+  pause_until: String?
+  pause_remaining: Int?
+}
+
+extend JetStream {
+  // Creates a consumer. Already there with the same settings: its
+  // information; with other settings: Conflict.
+  fn add_consumer(self, stream: String, cfg: ConsumerConfig) -> ConsumerInfo! {
+    self.put_consumer(stream, cfg, "create")
+  }
+
+  // Changes a consumer's settings; NotFound if it isn't there.
+  fn update_consumer(self, stream: String, cfg: ConsumerConfig) -> ConsumerInfo! {
+    self.put_consumer(stream, cfg, "update")
+  }
+
+  fn create_or_update_consumer(self, stream: String, cfg: ConsumerConfig) -> ConsumerInfo! {
+    self.put_consumer(stream, cfg, "")
+  }
+
+  private fn put_consumer(self, stream: String, cfg: ConsumerConfig, action: String) -> ConsumerInfo! {
+    check_name("stream", stream)?
+    if cfg.durable and cfg.name == "" {
+      return Invalid("nats: a durable consumer needs a name")
+    }
+    var what = "CONSUMER.CREATE.{stream}"
+    if cfg.name != "" {
+      check_name("consumer", cfg.name)?
+      what = "{what}.{cfg.name}"
+      // One filter goes in the subject too: permissions can then allow
+      // consumers on some subjects only.
+      if cfg.filter_subjects.len() == 1 {
+        check_subject(cfg.filter_subjects[0], true)?
+        what = "{what}.{cfg.filter_subjects[0]}"
+      }
+    }
+    consumer_info_of(api(self, what, consumer_json(stream, cfg, action))?)
+  }
+
+  fn delete_consumer(self, stream: String, name: String) -> ! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    let _r = api(self, "CONSUMER.DELETE.{stream}.{name}", "")?
+  }
+
+  fn consumer_info(self, stream: String, name: String) -> ConsumerInfo! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    consumer_info_of(api(self, "CONSUMER.INFO.{stream}.{name}", "")?)
+  }
+
+  fn consumer_names(self, stream: String) -> List[String]! {
+    check_name("stream", stream)?
+    var out: List[String] = []
+    while true {
+      let page: WireNames? = json.decode(api(self, "CONSUMER.NAMES.{stream}", obj().int("offset", out.len()).done())?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent names this client can't read")
+      }
+      let names = p.consumers ?? []
+      for n in names {
+        out.push(n)
+      }
+      if names.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  fn consumers(self, stream: String) -> List[ConsumerInfo]! {
+    check_name("stream", stream)?
+    var out: List[ConsumerInfo] = []
+    while true {
+      let page: WireConsumerList? = json.decode(api(self, "CONSUMER.LIST.{stream}", obj().int("offset", out.len()).done())?)
+      let p = match page {
+        some(v) -> v
+        none -> return Failed("nats: JetStream sent a list this client can't read")
+      }
+      let infos = p.consumers ?? []
+      for w in infos {
+        out.push(from_wire_consumer_info(w))
+      }
+      if infos.len() == 0 or out.len() >= p.total {
+        return out
+      }
+    }
+  }
+
+  // Stops sending until `until` (RFC 3339). Returns whether it's paused.
+  fn pause_consumer(self, stream: String, name: String, until: String) -> Bool! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    let r: WirePause? = json.decode(api(self, "CONSUMER.PAUSE.{stream}.{name}", obj().text("pause_until", until).done())?)
+    (r ?? WirePause(none, none, none)).paused ?? false
+  }
+
+  fn resume_consumer(self, stream: String, name: String) -> Bool! {
+    let paused = self.pause_consumer(stream, name, "")?
+    not paused
+  }
+
+  // Lets another client of a `PinnedClient` group take over.
+  fn unpin_consumer(self, stream: String, name: String, group: String) -> ! {
+    check_name("stream", stream)?
+    check_name("consumer", name)?
+    let _r = api(self, "CONSUMER.UNPIN.{stream}.{name}", obj().text("group", group).done())?
+  }
+}
+
+private fn sequences_of(w: WireSequences?) -> Sequences {
+  let s = w ?? WireSequences(none, none, none)
+  Sequences(s.consumer_seq ?? 0, s.stream_seq ?? 0, s.last_active ?? "")
+}
+
+private fn from_wire_consumer(w: WireConsumerConfig) -> ConsumerConfig {
+  var backoff: List[Int] = []
+  for b in w.backoff ?? [] {
+    backoff.push(ms_of(b))
+  }
+  var filters = w.filter_subjects ?? []
+  let one = w.filter_subject ?? ""
+  if one != "" {
+    filters = [one]
+  }
+  ConsumerConfig(
+    name: w.name ?? (w.durable_name ?? ""),
+    durable: (w.durable_name ?? "") != "",
+    description: w.description ?? "",
+    deliver_policy: w.deliver_policy ?? consumer_settings.DeliverAll,
+    opt_start_seq: w.opt_start_seq ?? 0,
+    opt_start_time: w.opt_start_time ?? "",
+    ack_policy: w.ack_policy ?? consumer_settings.AckExplicit,
+    ack_wait_ms: ms_of(w.ack_wait ?? 0),
+    max_deliver: w.max_deliver ?? -1,
+    backoff_ms: backoff,
+    filter_subjects: filters,
+    replay_policy: w.replay_policy ?? consumer_settings.ReplayInstant,
+    rate_limit_bps: w.rate_limit_bps ?? 0,
+    sample_freq: w.sample_freq ?? "",
+    max_waiting: w.max_waiting ?? 0,
+    max_ack_pending: w.max_ack_pending ?? 0,
+    headers_only: w.headers_only ?? false,
+    max_batch: w.max_batch ?? 0,
+    max_expires_ms: ms_of(w.max_expires ?? 0),
+    max_bytes: w.max_bytes ?? 0,
+    inactive_threshold_ms: ms_of(w.inactive_threshold ?? 0),
+    replicas: w.num_replicas ?? 0,
+    memory_storage: w.mem_storage ?? false,
+    metadata: w.metadata ?? {},
+    pause_until: w.pause_until ?? "",
+    priority_groups: w.priority_groups ?? [],
+    priority_policy: w.priority_policy ?? consumer_settings.NoPriority,
+    priority_timeout_ms: ms_of(w.priority_timeout ?? 0),
+    deliver_subject: w.deliver_subject ?? "",
+    deliver_group: w.deliver_group ?? "",
+    flow_control: w.flow_control ?? false,
+    idle_heartbeat_ms: ms_of(w.idle_heartbeat ?? 0),
+  )
+}
+
+private fn from_wire_consumer_info(w: WireConsumerInfo) -> ConsumerInfo {
+  ConsumerInfo(
+    stream: w.stream_name,
+    name: w.name,
+    created: w.created ?? "",
+    config: from_wire_consumer(w.config),
+    delivered: sequences_of(w.delivered),
+    ack_floor: sequences_of(w.ack_floor),
+    ack_pending: w.num_ack_pending ?? 0,
+    redelivered: w.num_redelivered ?? 0,
+    waiting: w.num_waiting ?? 0,
+    pending: w.num_pending ?? 0,
+    cluster: from_wire_cluster(w.cluster),
+    push_bound: w.push_bound ?? false,
+    paused: w.paused ?? false,
+    pause_remaining_ms: ms_of(w.pause_remaining ?? 0),
+  )
+}
+
+private fn consumer_info_of(text: String) -> ConsumerInfo! {
+  let w: WireConsumerInfo? = json.decode(text)
+  match w {
+    some(info) -> from_wire_consumer_info(info)
+    none -> return Failed("nats: JetStream sent consumer information this client can't read")
+  }
+}

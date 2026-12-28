@@ -1,0 +1,108 @@
+/*
+  What a service says of itself when the nats tool asks: ping, info and
+  statistics.
+*/
+
+import json
+import jetstream.api.{obj}
+import messages.subscriptions.{Sub}
+import services.services.{SvcCmd}
+
+type EndpointInfo {
+  name: String
+  subject: String
+  queue_group: String
+  metadata: Map[String, String]
+}
+
+type EndpointStats {
+  name: String
+  subject: String
+  queue_group: String
+  requests: Int
+  errors: Int
+  // "code:description" of the last error.
+  last_error: String
+  // Nanoseconds, all requests together and on average.
+  processing_time_ns: Int
+  average_processing_time_ns: Int
+}
+
+type ServiceInfo {
+  name: String
+  id: String
+  version: String
+  description: String
+  metadata: Map[String, String]
+  endpoints: List[EndpointInfo]
+}
+
+type ServiceStats {
+  name: String
+  id: String
+  version: String
+  metadata: Map[String, String]
+  // RFC 3339.
+  started: String
+  endpoints: List[EndpointStats]
+}
+
+// A discovery subject's process: asks the service, answers in JSON.
+fn discovery(sub: Sub, verb: String, box: Channel[SvcCmd]) {
+  for m in sub.messages {
+    let reply: Channel[String] = channel(1)
+    box.send(services.AskJson(verb, reply))
+    m.respond(reply.receive() ?? "") catch e {}
+  }
+}
+
+fn ping_json(i: ServiceInfo) -> String {
+  obj()
+    .raw("type", json.encode("io.nats.micro.v1.ping_response"))
+    .raw("name", json.encode(i.name))
+    .raw("id", json.encode(i.id))
+    .raw("version", json.encode(i.version))
+    .raw("metadata", json.encode(i.metadata))
+    .done()
+}
+
+fn info_json(i: ServiceInfo) -> String {
+  var eps: List[String] = []
+  for e in i.endpoints {
+    eps.push(obj().raw("name", json.encode(e.name)).raw("subject", json.encode(e.subject)).raw("queue_group", json.encode(e.queue_group)).raw("metadata", json.encode(e.metadata)).done())
+  }
+  obj()
+    .raw("type", json.encode("io.nats.micro.v1.info_response"))
+    .raw("name", json.encode(i.name))
+    .raw("id", json.encode(i.id))
+    .raw("version", json.encode(i.version))
+    .raw("metadata", json.encode(i.metadata))
+    .raw("description", json.encode(i.description))
+    .raw("endpoints", "[" + eps.join(",") + "]")
+    .done()
+}
+
+fn stats_json(s: ServiceStats) -> String {
+  var eps: List[String] = []
+  for e in s.endpoints {
+    eps.push(obj()
+      .raw("name", json.encode(e.name))
+      .raw("subject", json.encode(e.subject))
+      .raw("queue_group", json.encode(e.queue_group))
+      .raw("num_requests", "{e.requests}")
+      .raw("num_errors", "{e.errors}")
+      .raw("last_error", json.encode(e.last_error))
+      .raw("processing_time", "{e.processing_time_ns}")
+      .raw("average_processing_time", "{e.average_processing_time_ns}")
+      .done())
+  }
+  obj()
+    .raw("type", json.encode("io.nats.micro.v1.stats_response"))
+    .raw("name", json.encode(s.name))
+    .raw("id", json.encode(s.id))
+    .raw("version", json.encode(s.version))
+    .raw("metadata", json.encode(s.metadata))
+    .raw("started", json.encode(s.started))
+    .raw("endpoints", "[" + eps.join(",") + "]")
+    .done()
+}

@@ -1,13 +1,15 @@
 // Reading addresses and settings: no server needed.
 
 import nats
+import connection.{addresses, failures, reconnecting, wire}
+import messages.{messages, subjects}
 
-fn parsed(url: String) -> nats.Config {
-  nats.parse_url(url) ?? panic("refused: {url}")
+fn parsed(url: String) -> addresses.Config {
+  addresses.parse_url(url) ?? panic("refused: {url}")
 }
 
 fn refusal(url: String) -> String {
-  match nats.parse_url(url) {
+  match addresses.parse_url(url) {
     ok(_) -> "accepted"
     err(e) -> e.message
   }
@@ -31,8 +33,8 @@ fn test_several_servers() {
   assert_eq(c.servers[1].port, 4222)
   assert_eq(c.servers[2].host, "::1")
   assert_eq(c.servers[2].port, 4224)
-  assert_eq(nats.server_url(c.servers[2]), "nats://[::1]:4224")
-  assert_eq(nats.server_url(c.servers[1]), "tls://nats2.montreal.example:4222")
+  assert_eq(reconnecting.server_url(c.servers[2]), "nats://[::1]:4224")
+  assert_eq(reconnecting.server_url(c.servers[1]), "tls://nats2.montreal.example:4222")
   // Empty parts are skipped.
   assert_eq(parsed("nats://a,,nats://b,").servers.len(), 2)
 }
@@ -68,8 +70,8 @@ fn test_addresses_refused() {
 fn test_a_password_never_shows_in_a_refusal() {
   let r = refusal("http://ana:s3cret@localhost")
   assert_eq(r, "nats: an address starts with nats://, tls://, ws:// or wss://, got http://[hidden]@localhost")
-  assert_eq(nats.visible("ana:s3cret@localhost"), "[hidden]@localhost")
-  assert_eq(nats.visible("nats://localhost"), "nats://localhost")
+  assert_eq(addresses.visible("ana:s3cret@localhost"), "[hidden]@localhost")
+  assert_eq(addresses.visible("nats://localhost"), "nats://localhost")
 }
 
 fn test_escapes() {
@@ -166,7 +168,7 @@ fn test_connect_refuses_a_bad_address() {
 // ================================================================ subjects
 
 fn subject_refusal(s: String, wildcards: Bool) -> String {
-  match nats.check_subject(s, wildcards) {
+  match subjects.check_subject(s, wildcards) {
     ok -> "accepted"
     err(e) -> e.message
   }
@@ -193,67 +195,67 @@ fn test_a_long_subject_is_cut_in_messages() {
   while long.len() < 300 {
     long = long + long
   }
-  let shown = nats.visible_subject(long)
+  let shown = subjects.visible_subject(long)
   assert_eq(shown.len(), 200)
 }
 
 fn test_header_names_and_values() {
   var h: Map[String, List[String]] = {}
   h["Bad Name"] = ["x"]
-  match nats.encode_headers(h) {
+  match wire.encode_headers(h) {
     ok(_) -> panic("a header name with a space")
     err(e) -> assert_eq(e.message, "nats: a header name can't contain spaces or control characters: Bad Name")
   }
   var colon: Map[String, List[String]] = {}
   colon["a:b"] = ["x"]
-  match nats.encode_headers(colon) {
+  match wire.encode_headers(colon) {
     ok(_) -> panic("a header name with a colon")
     err(e) -> assert_eq(e.message, "nats: a header name can't be empty or contain a colon: a:b")
   }
   var empty: Map[String, List[String]] = {}
   empty[""] = ["x"]
-  match nats.encode_headers(empty) {
+  match wire.encode_headers(empty) {
     ok(_) -> panic("an empty header name")
     err(e) -> assert_eq(e.message, "nats: a header name can't be empty or contain a colon: ")
   }
   var broken: Map[String, List[String]] = {}
   broken["City"] = ["Montreal\r\nX-Evil: 1"]
-  match nats.encode_headers(broken) {
+  match wire.encode_headers(broken) {
     ok(_) -> panic("a header value with a line break")
     err(e) -> assert_eq(e.message, "nats: a header value can't contain a line break (header City)")
   }
 }
 
 fn test_headers_read_back() {
-  let h = nats.decode_headers("NATS/1.0 503 No Responders\r\nA: 1\r\nA:  2 \r\n\r\n".to_bytes()) ?? panic("not read")
+  let h = wire.decode_headers("NATS/1.0 503 No Responders\r\nA: 1\r\nA:  2 \r\n\r\n".to_bytes()) ?? panic("not read")
   assert_eq(h.status, 503)
   assert_eq(h.description, "No Responders")
   assert_eq((h.headers["A"] ?? []).join(","), "1,2")
-  let plain = nats.decode_headers("NATS/1.0\r\n\r\n".to_bytes()) ?? panic("not read")
+  let plain = wire.decode_headers("NATS/1.0\r\n\r\n".to_bytes()) ?? panic("not read")
   assert_eq(plain.status, 0)
   assert_eq(plain.headers.len(), 0)
-  match nats.decode_headers("HTTP/1.1\r\n\r\n".to_bytes()) {
+  match wire.decode_headers("HTTP/1.1\r\n\r\n".to_bytes()) {
     ok(_) -> panic("not NATS headers")
     err(e) -> assert_eq(e.message, "nats: headers that don't start with NATS/1.0")
   }
-  match nats.decode_headers("NATS/1.0\r\nno colon\r\n\r\n".to_bytes()) {
+  match wire.decode_headers("NATS/1.0\r\nno colon\r\n\r\n".to_bytes()) {
     ok(_) -> panic("a line without a name")
     err(e) -> assert_eq(e.message, "nats: a header line without a name: no colon")
   }
 }
 
 fn test_inboxes() {
-  let a = nats.nuid()
+  let a = messages.nuid()
   assert_eq(a.len(), 22)
-  assert_eq(a == nats.nuid(), false)
+  assert_eq(a == messages.nuid(), false)
 }
 
 fn test_server_errors_and_their_kinds() {
   let kinds = [
-    nats.server_error("Authorization Violation"),
-    nats.server_error("Permissions Violation for Publish to \"x\""),
-    nats.server_error("Maximum Payload Violation"),
-    nats.server_error("Stale Connection"),
+    failures.server_error("Authorization Violation"),
+    failures.server_error("Permissions Violation for Publish to \"x\""),
+    failures.server_error("Maximum Payload Violation"),
+    failures.server_error("Stale Connection"),
   ]
   var names: List[String] = []
   for e in kinds {
@@ -266,10 +268,10 @@ fn test_server_errors_and_their_kinds() {
     })
   }
   assert_eq(names.join(","), "Unauthorized,Forbidden,Invalid,Failed")
-  assert_eq(nats.unquote(" 'Stale Connection' "), "Stale Connection")
-  assert_eq(nats.unquote("'"), "'")
-  assert_eq(nats.last_index("a:b:c", ":") ?? -1, 3)
-  assert_eq(nats.last_index("abc", ":") ?? -1, -1)
+  assert_eq(addresses.unquote(" 'Stale Connection' "), "Stale Connection")
+  assert_eq(addresses.unquote("'"), "'")
+  assert_eq(addresses.last_index("a:b:c", ":") ?? -1, 3)
+  assert_eq(addresses.last_index("abc", ":") ?? -1, -1)
 }
 
 fn test_upper_case_escapes() {

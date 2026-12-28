@@ -1,0 +1,174 @@
+/*
+  NKeys: Ed25519 keys as NATS writes them.
+*/
+
+import base64
+import crypto
+
+/*
+  An NKey from its seed, to sign with:
+
+    let key = nats.nkey("SUAM...")?
+    print(key.public_key())     // UD...
+    let signature = key.sign(data)
+*/
+type KeyPair {
+  // The role, as its prefix letter's value: user, account, operator...
+  prefix: Int
+  #[Sensitive]
+  seed: Bytes
+
+  // The public key, as text ("U...", "A...", "O...").
+  fn public_key(self) -> String {
+    nkey_text([self.prefix], crypto.ed25519_public_key(self.seed))
+  }
+
+  // The seed, as text ("SU..."): a secret.
+  fn seed_text(self) -> String {
+    nkey_text([144 | (self.prefix >> 5), (self.prefix & 31) << 3], self.seed)
+  }
+
+  // The 64-byte Ed25519 signature of `data`.
+  fn sign(self, data: Bytes) -> Bytes {
+    crypto.ed25519_sign(self.seed, data)
+  }
+}
+
+// Whose key it is.
+enum Role {
+  UserKey = "user"
+  AccountKey = "account"
+  OperatorKey = "operator"
+  ServerKey = "server"
+  ClusterKey = "cluster"
+}
+
+let USER = 160
+let ACCOUNT = 0
+let OPERATOR = 112
+let SERVER = 104
+let CLUSTER = 16
+
+// The key pair of a seed's text ("SU...", "SA...", "SO...", "SN...", "SC...").
+fn nkey(seed: String) -> KeyPair! {
+  let raw = base32_decode(seed.trim()) ?? "".to_bytes()
+  if raw.len() != 36 or not crc_matches(raw) or raw.byte(0) & 248 != 144 {
+    return Invalid("nats: that isn't an NKey seed")
+  }
+  let prefix = ((raw.byte(0) & 7) << 5) | ((raw.byte(1) & 248) >> 3)
+  if not known_prefix(prefix) {
+    return Invalid("nats: that isn't an NKey seed")
+  }
+  KeyPair(prefix, raw.slice(2, 34))
+}
+
+// A new random key pair (for tests and tools; nsc makes them in production).
+fn new_nkey(role: Role) -> KeyPair {
+  let prefix = match role {
+    UserKey -> USER
+    AccountKey -> ACCOUNT
+    OperatorKey -> OPERATOR
+    ServerKey -> SERVER
+    ClusterKey -> CLUSTER
+  }
+  KeyPair(prefix, crypto.random_bytes(32))
+}
+
+// Whether `signature` is `data` signed by the owner of the public key
+// `public_key` ("U...", "A...", "O..."...); false for a key that isn't one.
+fn nkey_verify(public_key: String, data: Bytes, signature: Bytes) -> Bool {
+  let raw = base32_decode(public_key.trim()) ?? "".to_bytes()
+  if raw.len() != 35 or not crc_matches(raw) or not known_prefix(raw.byte(0)) {
+    return false
+  }
+  crypto.ed25519_verify(raw.slice(1, 33), data, signature)
+}
+
+private fn known_prefix(p: Int) -> Bool {
+  p == USER or p == ACCOUNT or p == OPERATOR or p == SERVER or p == CLUSTER
+}
+
+private fn nkey_text(head: List[Int], key: Bytes) -> String {
+  var all = head
+  for i in 0..key.len() {
+    all.push(key.byte(i))
+  }
+  let crc = crc16(all)
+  all.push(crc & 255)
+  all.push(crc >> 8)
+  base32_encode(all)
+}
+
+// Whether the last two bytes are the CRC-16 of the others (little-endian).
+private fn crc_matches(raw: Bytes) -> Bool {
+  var body: List[Int] = []
+  for i in 0..raw.len() - 2 {
+    body.push(raw.byte(i))
+  }
+  crc16(body) == raw.uint16_le(raw.len() - 2)
+}
+
+// CRC-16/XMODEM (polynomial 0x1021, starting at 0), as NKeys use.
+private fn crc16(data: List[Int]) -> Int {
+  var crc = 0
+  for b in data {
+    crc = crc ^ (b << 8)
+    for _ in 0..8 {
+      if crc & 0x8000 != 0 {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff
+      } else {
+        crc = (crc << 1) & 0xffff
+      }
+    }
+  }
+  crc
+}
+
+let BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+// Base32 (RFC 4648) without padding.
+private fn base32_encode(data: List[Int]) -> String {
+  var out: List[String] = []
+  var bits = 0
+  var count = 0
+  for b in data {
+    bits = (bits << 8) | b
+    count += 8
+    while count >= 5 {
+      count -= 5
+      let at = (bits >> count) & 31
+      out.push(BASE32.slice(at, at + 1))
+    }
+    bits = bits & ((1 << count) - 1)
+  }
+  if count > 0 {
+    let at = (bits << (5 - count)) & 31
+    out.push(BASE32.slice(at, at + 1))
+  }
+  out.join("")
+}
+
+private fn base32_decode(text: String) -> Bytes? {
+  var out: List[Int] = []
+  var bits = 0
+  var count = 0
+  for i in 0..text.len() {
+    let v = BASE32.find(text.slice(i, i + 1)) ?? -1
+    if v < 0 {
+      return none
+    }
+    bits = (bits << 5) | v
+    count += 5
+    if count >= 8 {
+      count -= 8
+      out.push((bits >> count) & 255)
+      bits = bits & ((1 << count) - 1)
+    }
+  }
+  Bytes.from_list(out)
+}
+
+// Base64 for URLs, without padding (what the server expects for sig).
+fn base64_url(data: Bytes) -> String {
+  base64.encode(data).replace("+", "-").replace("/", "_").replace("=", "")
+}

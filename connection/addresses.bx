@@ -1,0 +1,324 @@
+/*
+  Addresses: the servers they name, and their settings.
+*/
+
+type Server {
+  host: String
+  port: Int
+  secure: Bool
+  // Over WebSocket, at this path.
+  web: Bool
+  path: String
+  // Announced by the cluster rather than given.
+  discovered: Bool
+  // Tries since it last worked.
+  tries: Int
+  last_try: Int
+}
+
+// What an address says.
+type Config {
+  servers: List[Server]
+  user: String
+  #[Sensitive]
+  password: String
+  #[Sensitive]
+  token: String
+  name: String
+  echo: Bool
+  verbose: Bool
+  pedantic: Bool
+  ping_interval: Int
+  max_pings_out: Int
+  connect_timeout: Int
+  timeout: Int
+  reconnect: Bool
+  max_reconnects: Int
+  reconnect_wait: Int
+  reconnect_jitter: Int
+  reconnect_jitter_tls: Int
+  reconnect_buffer: Int
+  retry_on_failed_connect: Bool
+  randomize: Bool
+  use_discovered: Bool
+  drain_timeout: Int
+  inbox_prefix: String
+  pending_msgs: Int
+  pending_bytes: Int
+  ca: String
+  cert: String
+  key: String
+  tls_first: Bool
+  // NKey and JWT login: files read at every connect, so rotated keys work.
+  creds: String
+  nkey_seed_file: String
+  user_jwt_file: String
+}
+
+private fn defaults() -> Config {
+  Config([], "", "", "", "", true, false, false, 120_000, 2, 2_000, 10_000, true, 60, 2_000, 100, 1_000, 8_388_608, false, true, true, 30_000, "_INBOX", 524_288, 67_108_864, "", "", "", false, "", "", "")
+}
+
+fn parse_url(url: String) -> Config! {
+  var cfg = defaults()
+  var rest = url.trim()
+  var query = ""
+  let q = rest.find("?") ?? -1
+  if q >= 0 {
+    query = rest.slice(q + 1, rest.len())
+    rest = rest.slice(0, q)
+  }
+
+  for part in rest.split(",") {
+    let one = part.trim()
+    if one == "" {
+      continue
+    }
+    var s = one
+    var secure = false
+    var web = false
+    var port = 4222
+    if s.starts_with("tls://") {
+      secure = true
+      s = s.slice(6, s.len())
+    } else if s.starts_with("nats://") {
+      s = s.slice(7, s.len())
+    } else if s.starts_with("wss://") {
+      secure = true
+      web = true
+      port = 443
+      s = s.slice(6, s.len())
+    } else if s.starts_with("ws://") {
+      web = true
+      port = 80
+      s = s.slice(5, s.len())
+    } else {
+      return Invalid("nats: an address starts with nats://, tls://, ws:// or wss://, got {visible(one)}")
+    }
+    if cfg.servers.len() > 0 and cfg.servers[0].web != web {
+      return Invalid("nats: WebSocket addresses (ws://, wss://) and the others can't be mixed")
+    }
+    // A path means nothing to NATS, but WebSocket asks for one.
+    var path = "/"
+    let slash = s.find("/") ?? -1
+    if slash >= 0 {
+      path = s.slice(slash, s.len())
+      s = s.slice(0, slash)
+    }
+    let at = last_index(s, "@") ?? -1
+    if at >= 0 {
+      let who = s.slice(0, at)
+      s = s.slice(at + 1, s.len())
+      let colon = who.find(":") ?? -1
+      if colon >= 0 {
+        cfg.user = decode(who.slice(0, colon))?
+        cfg.password = decode(who.slice(colon + 1, who.len()))?
+      } else {
+        cfg.token = decode(who)?
+      }
+    }
+    let hp = host_port(s, visible(one), port)?
+    cfg.servers.push(Server(hp.host, hp.port, secure, web, path, false, 0, 0))
+  }
+  if cfg.servers.len() == 0 {
+    return Invalid("nats: no server in the address")
+  }
+
+  for pair in query.split("&") {
+    if pair == "" {
+      continue
+    }
+    let eq = pair.find("=") ?? pair.len()
+    let name = pair.slice(0, eq)
+    let value = decode(if eq < pair.len() { pair.slice(eq + 1, pair.len()) } else { "" })?
+    match name {
+      "name" -> cfg.name = value
+      "token" -> cfg.token = value
+      "no_echo" -> cfg.echo = not flag(name, value)?
+      "verbose" -> cfg.verbose = flag(name, value)?
+      "pedantic" -> cfg.pedantic = flag(name, value)?
+      "ping_interval" -> cfg.ping_interval = number(name, value, 1, 86_400_000)?
+      "max_pings_out" -> cfg.max_pings_out = number(name, value, 1, 1_000)?
+      "connect_timeout" -> cfg.connect_timeout = number(name, value, 1, 3_600_000)?
+      "timeout" -> cfg.timeout = number(name, value, 1, 3_600_000)?
+      "reconnect" -> cfg.reconnect = flag(name, value)?
+      "max_reconnects" -> cfg.max_reconnects = number(name, value, -1, 1_000_000)?
+      "reconnect_wait" -> cfg.reconnect_wait = number(name, value, 0, 3_600_000)?
+      "reconnect_jitter" -> {
+        cfg.reconnect_jitter = number(name, value, 0, 3_600_000)?
+        cfg.reconnect_jitter_tls = cfg.reconnect_jitter
+      }
+      "reconnect_buffer" -> cfg.reconnect_buffer = number(name, value, 0, 1_073_741_824)?
+      "retry_on_failed_connect" -> cfg.retry_on_failed_connect = flag(name, value)?
+      "no_randomize" -> cfg.randomize = not flag(name, value)?
+      "ignore_discovered" -> cfg.use_discovered = not flag(name, value)?
+      "drain_timeout" -> cfg.drain_timeout = number(name, value, 1, 3_600_000)?
+      "inbox_prefix" -> {
+        if value == "" or value.contains(" ") or value.contains("*") or value.contains(">") or value.ends_with(".") {
+          return Invalid("nats: inbox_prefix is a subject without wildcards, got {value}")
+        }
+        cfg.inbox_prefix = value
+      }
+      "pending_msgs" -> cfg.pending_msgs = number(name, value, 1, 1_000_000_000)?
+      "pending_bytes" -> cfg.pending_bytes = number(name, value, 1, 1 << 40)?
+      "cacertfile" -> cfg.ca = value
+      "certfile" -> cfg.cert = value
+      "keyfile" -> cfg.key = value
+      "tls_first" -> cfg.tls_first = flag(name, value)?
+      "creds" -> cfg.creds = value
+      "nkey_seed_file" -> cfg.nkey_seed_file = value
+      "user_jwt_file" -> cfg.user_jwt_file = value
+      _ -> return Invalid("nats: no setting named {name} (see the README for the list)")
+    }
+  }
+
+  if (cfg.cert == "") != (cfg.key == "") {
+    return Invalid("nats: a client certificate needs both certfile and keyfile")
+  }
+  if cfg.creds != "" and (cfg.nkey_seed_file != "" or cfg.user_jwt_file != "") {
+    return Invalid("nats: creds holds both the JWT and the seed: give it alone, or user_jwt_file with nkey_seed_file")
+  }
+  if cfg.user_jwt_file != "" and cfg.nkey_seed_file == "" {
+    return Invalid("nats: user_jwt_file needs nkey_seed_file, the seed that signs for it")
+  }
+  if cfg.tls_first {
+    for i in 0..cfg.servers.len() {
+      var s = cfg.servers[i]
+      s.secure = true
+      cfg.servers[i] = s
+    }
+  }
+  cfg
+}
+
+type HostPort {
+  host: String
+  port: Int
+}
+
+fn host_port(s: String, shown: String, default_port: Int) -> HostPort! {
+  var host = s
+  var port = default_port
+  // [::1]:4222
+  if host.starts_with("[") {
+    let end = host.find("]") ?? -1
+    if end < 0 {
+      return Invalid("nats: an IPv6 address needs its ], got {shown}")
+    }
+    let after = host.slice(end + 1, host.len())
+    host = host.slice(1, end)
+    if after.starts_with(":") {
+      port = number("port", after.slice(1, after.len()), 1, 65535)?
+    } else if after != "" {
+      return Invalid("nats: what follows the host isn't a port in {shown}")
+    }
+  } else {
+    let colon = last_index(host, ":") ?? -1
+    if colon >= 0 {
+      port = number("port", host.slice(colon + 1, host.len()), 1, 65535)?
+      host = host.slice(0, colon)
+    }
+  }
+  if host == "" {
+    return Invalid("nats: no host in {shown}")
+  }
+  HostPort(host, port)
+}
+
+// The address with its password and token hidden, for messages.
+fn visible(url: String) -> String {
+  let at = last_index(url, "@") ?? -1
+  if at < 0 {
+    return url
+  }
+  let scheme = url.find("://") ?? -1
+  if scheme < 0 or scheme > at {
+    return "[hidden]@" + url.slice(at + 1, url.len())
+  }
+  url.slice(0, scheme + 3) + "[hidden]@" + url.slice(at + 1, url.len())
+}
+
+private fn flag(name: String, value: String) -> Bool! {
+  if value == "true" {
+    return true
+  }
+  if value == "false" {
+    return false
+  }
+  Invalid("nats: {name} is true or false, got {value}")
+}
+
+private fn number(name: String, value: String, low: Int, high: Int) -> Int! {
+  let n = value.to_int() ?? low - 1
+  if n < low or n > high {
+    return Invalid("nats: {name} is a number from {low} to {high}, got {value}")
+  }
+  n
+}
+
+// Where `c` (one character) last appears in `s`, or none.
+private fn last_index(s: String, c: String) -> Int? {
+  let want = c.byte(0)
+  var i = s.len() - 1
+  while i >= 0 {
+    if s.byte(i) == want {
+      return i
+    }
+    i -= 1
+  }
+  none
+}
+
+// A server's error text, without its quotes: 'Authorization Violation'.
+fn unquote(text: String) -> String {
+  let t = text.trim()
+  if t.len() >= 2 and t.starts_with("'") and t.ends_with("'") {
+    return t.slice(1, t.len() - 1)
+  }
+  t
+}
+
+// %XX escapes, as in URLs.
+private fn decode(s: String) -> String! {
+  if not s.contains("%") {
+    return s
+  }
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+  while i < b.len() {
+    let c = b.byte(i)
+    if c == 37 {
+      if i + 2 >= b.len() {
+        return Invalid("nats: a % in the address isn't followed by two hex digits")
+      }
+      let h = hex_digit(b.byte(i + 1))
+      let l = hex_digit(b.byte(i + 2))
+      if h < 0 or l < 0 {
+        return Invalid("nats: a % in the address isn't followed by two hex digits")
+      }
+      out.push(h * 16 + l)
+      i += 3
+    } else {
+      out.push(c)
+      i += 1
+    }
+  }
+  match (Bytes.from_list(out) ?? "".to_bytes()).to_string() {
+    some(t) -> t
+    none -> Invalid("nats: the address isn't valid UTF-8 once decoded")
+  }
+}
+
+private fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  -1
+}

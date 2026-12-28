@@ -5,6 +5,7 @@
 import base64
 import crypto
 import nats
+import keyvalue.{buckets}
 import time
 
 // ---------------------------------------------------------------- helpers
@@ -293,11 +294,11 @@ fn test_the_marker_of_a_key_whose_time_was_up() -> ! {
 }
 
 fn test_every_marker_of_the_server() {
-  assert_eq(nats.operation_of({"Nats-Marker-Reason": ["MaxAge"]}), nats.Purged)
-  assert_eq(nats.operation_of({"Nats-Marker-Reason": ["Purge"]}), nats.Purged)
-  assert_eq(nats.operation_of({"Nats-Marker-Reason": ["Remove"]}), nats.Deleted)
-  assert_eq(nats.operation_of({"KV-Operation": [""]}), nats.Put)
-  assert_eq(nats.operation_of({}), nats.Put)
+  assert_eq(buckets.operation_of({"Nats-Marker-Reason": ["MaxAge"]}), nats.Purged)
+  assert_eq(buckets.operation_of({"Nats-Marker-Reason": ["Purge"]}), nats.Purged)
+  assert_eq(buckets.operation_of({"Nats-Marker-Reason": ["Remove"]}), nats.Deleted)
+  assert_eq(buckets.operation_of({"KV-Operation": [""]}), nats.Put)
+  assert_eq(buckets.operation_of({}), nats.Put)
 }
 
 // Every value of each setting, as the server takes it and gives it back.
