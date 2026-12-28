@@ -232,6 +232,15 @@ fn test_old_markers_are_purged() -> ! {
   j.delete_key_value("kv_markers")?
 }
 
+// The server's clock can be a little ahead of this computer's: "all of them"
+// is all of them.
+fn test_markers_of_a_server_whose_clock_is_ahead() {
+  assert_eq(nats.is_old(1_000, 990, 0), true)
+  assert_eq(nats.is_old(1_000, 1_000, 0), true)
+  assert_eq(nats.is_old(1_000, 1_500, 600), false)
+  assert_eq(nats.is_old(1_000, 1_601, 600), true)
+}
+
 // ---------------------------------------------------------------- watching
 
 fn test_a_watch_sees_values_then_changes() -> ! {

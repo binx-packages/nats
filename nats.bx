@@ -5694,14 +5694,14 @@ type KeyValue {
   }
 
   // Removes the markers of removed keys: those older than `older_ms`
-  // entirely, the newer ones down to the marker alone.
+  // entirely (0: all of them), the newer ones down to the marker alone.
   fn purge_deletes(self, older_ms: Int) -> ! {
     // The date, not time.now_ms() (a clock for measuring durations).
-    let cutoff = time.now().unix_ms() - older_ms
+    let now = time.now().unix_ms()
     for e in self.read_all([self.prefix + ">"], "last_per_subject", true)? {
       if e.operation != "PUT" {
         let when = (time.parse(e.created) ?? time.from_unix(0)).unix_ms()
-        let keep = if when < cutoff { 0 } else { 1 }
+        let keep = if is_old(when, now, older_ms) { 0 } else { 1 }
         let _n = self.js.purge(self.stream, self.prefix + e.key, keep, 0)?
       }
     }
@@ -5710,6 +5710,12 @@ type KeyValue {
   fn status(self) -> KvStatus! {
     kv_status_of(self.bucket, self.js.stream_info(self.stream)?)
   }
+}
+
+// Is a marker made at `when`, on the server's clock, older than `older_ms`?
+// That clock can be ahead of this computer's: with 0 every marker is.
+private fn is_old(when: Int, now: Int, older_ms: Int) -> Bool {
+  older_ms <= 0 or when < now - older_ms
 }
 
 // Changes to a bucket's keys.
