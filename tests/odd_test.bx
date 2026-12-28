@@ -389,7 +389,7 @@ fn test_lowercase_and_acknowledgements() -> ! {
   spawn lowercase_server(l)
   let nc = client(25822, "")
   let sub = nc.subscribe("a")?
-  match sub.next_within(5_000) ?? none {
+  match sub.next_within(5_000)? {
     some(m) -> assert_eq(m.text(), "hi")
     none -> panic("nothing came")
   }
@@ -423,7 +423,7 @@ fn test_odd_messages() -> ! {
   let events = nc.events()
   let sub = nc.subscribe("a")?
   assert_eq(next_event(events, "server error"), "a message on a with headers that can't be read")
-  match sub.next_within(5_000) ?? none {
+  match sub.next_within(5_000)? {
     some(m) -> {
       assert_eq(m.text(), "ok")
       assert_eq(m.reply, "answers.here")

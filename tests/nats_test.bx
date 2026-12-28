@@ -76,7 +76,7 @@ fn test_bytes_come_back_as_sent() -> ! {
   let sub = nc.subscribe(subject)?
   let data = Bytes.from_list([0, 13, 10, 255, 32, 80, 85, 66]) ?? "".to_bytes()
   nc.publish_bytes(subject, data)?
-  match sub.next_within(5_000) ?? none {
+  match sub.next_within(5_000)? {
     some(m) -> assert_eq(m.data.hex(), data.hex())
     none -> panic("nothing came")
   }
@@ -88,7 +88,7 @@ fn test_an_empty_message() -> ! {
   let subject = fresh("empty")
   let sub = nc.subscribe(subject)?
   nc.publish(subject, "")?
-  match sub.next_within(5_000) ?? none {
+  match sub.next_within(5_000)? {
     some(m) -> assert_eq(m.data.len(), 0)
     none -> panic("nothing came")
   }
@@ -102,7 +102,7 @@ fn test_wildcards() -> ! {
   let rest = nc.subscribe("{base}.>")?
   nc.publish("{base}.orders.created", "1")?
   nc.publish("{base}.orders.paid.today", "2")?
-  match one.next_within(5_000) ?? none {
+  match one.next_within(5_000)? {
     some(m) -> assert_eq(m.subject, "{base}.orders.created")
     none -> panic("nothing came")
   }
@@ -144,7 +144,7 @@ fn test_headers_and_a_reply_subject() -> ! {
     .set_header("Region", "Quebec")
     .reply_to("answers.here")
   nc.publish_msg(m)?
-  match sub.next_within(5_000) ?? none {
+  match sub.next_within(5_000)? {
     some(got) -> {
       assert_eq(got.text(), "body")
       assert_eq(got.reply, "answers.here")
@@ -260,7 +260,7 @@ fn test_a_message_that_isnt_a_request_cant_be_answered() -> ! {
   let subject = fresh("noreply")
   let sub = nc.subscribe(subject)?
   nc.publish(subject, "x")?
-  match sub.next_within(5_000) ?? none {
+  match sub.next_within(5_000)? {
     some(m) -> {
       match m.respond("answer") {
         ok -> panic("answered a message without a reply subject")
@@ -490,7 +490,7 @@ fn test_a_message_bigger_than_the_server_takes() -> ! {
   let subject = fresh("limit")
   let sub = nc.subscribe(subject)?
   nc.publish(subject, filled("y", 1_048_576))?
-  match sub.next_within(5_000) ?? none {
+  match sub.next_within(5_000)? {
     some(got) -> assert_eq(got.data.len(), 1_048_576)
     none -> panic("nothing came")
   }

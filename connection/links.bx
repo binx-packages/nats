@@ -33,7 +33,7 @@ enum Link {
     match self {
       Plain(c) -> c.read_bytes()
       Secure(c) -> c.read_bytes()
-      Web(raw, f) -> f.next(raw, -1) ?? none
+      Web(raw, f) -> f.next(raw, -1) catch _ { none }
     }
   }
 
