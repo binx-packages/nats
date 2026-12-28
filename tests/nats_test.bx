@@ -544,8 +544,10 @@ fn test_a_slow_subscription_drops_past_its_limits() -> ! {
 
   // By bytes too.
   sub.set_pending_limits(1_000, 10)?
-  nc.publish(subject, "0123456789")?
-  nc.publish(subject, "more")?
+  // (The subscription may have one in its hand already, and one waits.)
+  for _ in 0..3 {
+    nc.publish(subject, "0123456789")?
+  }
   nc.flush()?
   dropped_at_least(sub, 45)
   assert_eq(sub.pending().dropped >= 45, true)
