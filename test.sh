@@ -6,16 +6,16 @@
 # all three, one after the other, with ./test.sh --all.
 #
 # The servers (tests/data/*.conf), all on 127.0.0.1:
-#   54222  the main server, with JetStream: users binx (binx-secret, also anyone who
+#   24222  the main server, with JetStream: users binx (binx-secret, also anyone who
 #          doesn't log in) and ana (limited to allowed.>), and sys, the
-#          system account; monitoring on 58222; WebSocket (ws://) on 54280
-#   54225  takes the token montreal-token
-#   54226  TLS, either first or after INFO (tests/data's certificates);
-#          WebSocket over TLS (wss://) on 54243
-#   54227  TLS with client certificates (tests/data/client.pem)
-#   54228  the user of tests/data/user.nk logs in by NKey
-#   54229  operator mode (JWT): tests/data/user.creds logs in
-#   54231, 54232  a two-server cluster
+#          system account; monitoring on 24282; WebSocket (ws://) on 24280
+#   24225  takes the token montreal-token
+#   24226  TLS, either first or after INFO (tests/data's certificates);
+#          WebSocket over TLS (wss://) on 24243
+#   24227  TLS with client certificates (tests/data/client.pem)
+#   24228  the user of tests/data/user.nk logs in by NKey
+#   24229  operator mode (JWT): tests/data/user.creds logs in
+#   24231, 24232  a two-server cluster
 set -eu
 cd "$(dirname "$0")"
 
@@ -48,14 +48,14 @@ start() {
   docker run -d --name "$name" --network "$net" "$@" \
     -v "$PWD/tests/data:/testdata:ro" "$image" -c "/testdata/$conf" >/dev/null
 }
-start binx-nats-main main.conf -p 127.0.0.1:54222:4222 -p 127.0.0.1:58222:8222 -p 127.0.0.1:54280:8080
-start binx-nats-token token.conf -p 127.0.0.1:54225:4222
-start binx-nats-tls tls.conf -p 127.0.0.1:54226:4222 -p 127.0.0.1:54243:8443
-start binx-nats-mtls mtls.conf -p 127.0.0.1:54227:4222
-start binx-nats-nkey nkey.conf -p 127.0.0.1:54228:4222
-start binx-nats-jwt jwt.conf -p 127.0.0.1:54229:4222
-start binx-nats-c1 cluster1.conf -p 127.0.0.1:54231:4222
-start binx-nats-c2 cluster2.conf -p 127.0.0.1:54232:4222
+start binx-nats-main main.conf -p 127.0.0.1:24222:4222 -p 127.0.0.1:24282:8222 -p 127.0.0.1:24280:8080
+start binx-nats-token token.conf -p 127.0.0.1:24225:4222
+start binx-nats-tls tls.conf -p 127.0.0.1:24226:4222 -p 127.0.0.1:24243:8443
+start binx-nats-mtls mtls.conf -p 127.0.0.1:24227:4222
+start binx-nats-nkey nkey.conf -p 127.0.0.1:24228:4222
+start binx-nats-jwt jwt.conf -p 127.0.0.1:24229:4222
+start binx-nats-c1 cluster1.conf -p 127.0.0.1:24231:4222
+start binx-nats-c2 cluster2.conf -p 127.0.0.1:24232:4222
 
 # KEEP=1 leaves the servers running afterwards, to run single test files.
 if [ -z "${KEEP:-}" ]; then
@@ -64,8 +64,8 @@ fi
 
 # Ready when every server answers, and the cluster's two servers see each other.
 tries=0
-until curl -fs http://127.0.0.1:58222/healthz >/dev/null 2>&1 &&
-  for p in 54225 54226 54227 54228 54229 54231 54232 54280 54243; do nc -z 127.0.0.1 $p 2>/dev/null || exit 1; done &&
+until curl -fs http://127.0.0.1:24282/healthz >/dev/null 2>&1 &&
+  for p in 24225 24226 24227 24228 24229 24231 24232 24280 24243; do nc -z 127.0.0.1 $p 2>/dev/null || exit 1; done &&
   docker logs binx-nats-c1 2>&1 | grep -q "Route connection created"; do
   tries=$((tries + 1))
   if [ "$tries" -gt 60 ]; then

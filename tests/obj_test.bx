@@ -7,7 +7,7 @@ import nats
 // ---------------------------------------------------------------- helpers
 
 fn js() -> nats.JetStream {
-  let nc = nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+  let nc = nats.connect("nats://binx:binx-secret@localhost:24222") ?? panic("no server: run ./test.sh")
   nats.jetstream(nc)
 }
 

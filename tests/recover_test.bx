@@ -56,16 +56,16 @@ fn next_text(sub: nats.Sub) -> String {
 // ================================================================ the same server
 
 fn test_a_dropped_connection_comes_back_with_its_subscriptions() -> ! {
-  let nc = nats.connect("nats://127.0.0.1:54222?name=binx-recover&reconnect_wait=100")?
+  let nc = nats.connect("nats://127.0.0.1:24222?name=binx-recover&reconnect_wait=100")?
   let events = nc.events()
   let subject = "recover.{time.now_ms()}"
   let sub = nc.subscribe(subject)?
   let queue = nc.queue_subscribe("{subject}.q", "workers")?
   nc.flush()?
 
-  kick(54222, nc)?
+  kick(24222, nc)?
   assert_eq(next_event(events, "disconnected").len() > 0, true)
-  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:54222")
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:24222")
   assert_eq(nc.stats().reconnects, 1)
   assert_eq(nc.is_connected(), true)
 
@@ -84,30 +84,30 @@ fn answer(sub: nats.Sub) {
 }
 
 fn test_requests_work_after_a_drop() -> ! {
-  let nc = nats.connect("nats://127.0.0.1:54222?reconnect_wait=100")?
+  let nc = nats.connect("nats://127.0.0.1:24222?reconnect_wait=100")?
   let events = nc.events()
   let subject = "recover-req.{time.now_ms()}"
   let svc = nc.subscribe(subject)?
   spawn answer(svc)
   nc.flush()?
   assert_eq(nc.request(subject, "before", 5_000)?.text(), "still here")
-  kick(54222, nc)?
-  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:54222")
+  kick(24222, nc)?
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:24222")
   // The answers' subscription came back too.
   assert_eq(nc.request(subject, "after", 5_000)?.text(), "still here")
   nc.close()
 }
 
 fn test_an_auto_unsubscribe_survives_a_drop() -> ! {
-  let nc = nats.connect("nats://127.0.0.1:54222?reconnect_wait=100")?
+  let nc = nats.connect("nats://127.0.0.1:24222?reconnect_wait=100")?
   let events = nc.events()
   let subject = "recover-auto.{time.now_ms()}"
   let sub = nc.subscribe(subject)?
   sub.auto_unsubscribe(3)?
   nc.publish(subject, "1")?
   assert_eq(next_text(sub), "1")
-  kick(54222, nc)?
-  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:54222")
+  kick(24222, nc)?
+  assert_eq(next_event(events, "reconnected"), "nats://127.0.0.1:24222")
   for i in 2..6 {
     nc.publish(subject, "{i}")?
   }
@@ -120,10 +120,10 @@ fn test_an_auto_unsubscribe_survives_a_drop() -> ! {
 }
 
 fn test_without_reconnecting_a_drop_closes_it() -> ! {
-  let nc = nats.connect("nats://127.0.0.1:54222?reconnect=false")?
+  let nc = nats.connect("nats://127.0.0.1:24222?reconnect=false")?
   let events = nc.events()
   let sub = nc.subscribe("recover-none.{time.now_ms()}")?
-  kick(54222, nc)?
+  kick(24222, nc)?
   assert_eq(next_event(events, "closed").len() > 0, true)
   assert_eq(nc.status(), nats.Ended)
   // Its subscriptions end, saying why.
@@ -138,11 +138,11 @@ fn test_without_reconnecting_a_drop_closes_it() -> ! {
 
 fn test_a_cluster_moves_to_another_server() -> ! {
   // Given only server 2, it learns about server 1 from it.
-  let nc = nats.connect("nats://localhost:54232?no_randomize=true&reconnect_wait=100")?
+  let nc = nats.connect("nats://localhost:24232?no_randomize=true&reconnect_wait=100")?
   let events = nc.events()
   var learned = false
   for url in nc.servers() {
-    if url == "nats://localhost:54231" {
+    if url == "nats://localhost:24231" {
       learned = true
     }
   }
@@ -152,14 +152,14 @@ fn test_a_cluster_moves_to_another_server() -> ! {
   nc.flush()?
 
   // Dropped by server 2: it moves to server 1, the next one.
-  kick(54232, nc)?
-  assert_eq(next_event(events, "reconnected"), "nats://localhost:54231")
+  kick(24232, nc)?
+  assert_eq(next_event(events, "reconnected"), "nats://localhost:24231")
   nc.publish(subject, "through server 1")?
   assert_eq(next_text(sub), "through server 1")
 
   // A message published to the other server comes through the cluster.
-  let other = nats.connect("nats://127.0.0.1:54232?ignore_discovered=true")?
-  assert_eq(other.servers().join(","), "nats://127.0.0.1:54232")
+  let other = nats.connect("nats://127.0.0.1:24232?ignore_discovered=true")?
+  assert_eq(other.servers().join(","), "nats://127.0.0.1:24232")
   other.publish(subject, "from server 2")?
   other.close()
   assert_eq(next_text(sub), "from server 2")

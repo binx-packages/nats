@@ -7,7 +7,7 @@ import time
 // ================================================================ helpers
 
 fn main_server() -> nats.Conn {
-  nats.connect("nats://127.0.0.1:54222?name=binx-tests") ?? panic("can't connect to the test server: run ./test.sh")
+  nats.connect("nats://127.0.0.1:24222?name=binx-tests") ?? panic("can't connect to the test server: run ./test.sh")
 }
 
 // A subject no other test uses, so tests can run at the same time.
@@ -160,7 +160,7 @@ fn test_headers_and_a_reply_subject() -> ! {
 }
 
 fn test_no_echo_skips_what_the_connection_publishes() -> ! {
-  let nc = nats.connect("nats://127.0.0.1:54222?no_echo=true")?
+  let nc = nats.connect("nats://127.0.0.1:24222?no_echo=true")?
   let other = main_server()
   let subject = fresh("echo")
   let sub = nc.subscribe(subject)?
@@ -294,7 +294,7 @@ fn test_inboxes_are_unique() -> ! {
   assert_eq(a.len(), 7 + 22)
   assert_eq(a == b, false)
   nc.close()
-  let custom = nats.connect("nats://127.0.0.1:54222?inbox_prefix=_MY.montreal")?
+  let custom = nats.connect("nats://127.0.0.1:24222?inbox_prefix=_MY.montreal")?
   assert_eq(custom.new_inbox().starts_with("_MY.montreal."), true)
   // Requests use it too.
   let subject = fresh("prefix")
@@ -572,7 +572,7 @@ fn test_what_the_connection_says_about_itself() -> ! {
   let nc = main_server()
   assert_eq(nc.is_connected(), true)
   assert_eq(nc.status(), nats.Connected)
-  assert_eq(nc.connected_url(), "nats://127.0.0.1:54222")
+  assert_eq(nc.connected_url(), "nats://127.0.0.1:24222")
   assert_eq(nc.servers().len() >= 1, true)
   assert_eq(nc.info().server_id.len() > 0, true)
   assert_eq(nc.info().version.len() > 0, true)
@@ -627,7 +627,7 @@ fn test_a_time_limit_for_each_call() -> ! {
 }
 
 fn test_verbose_and_pedantic() -> ! {
-  let nc = nats.connect("nats://127.0.0.1:54222?verbose=true&pedantic=true")?
+  let nc = nats.connect("nats://127.0.0.1:24222?verbose=true&pedantic=true")?
   let subject = fresh("verbose")
   let sub = nc.subscribe(subject)?
   nc.publish(subject, "acknowledged")?
@@ -638,7 +638,7 @@ fn test_verbose_and_pedantic() -> ! {
 // ================================================================ logging in
 
 fn test_a_user_and_password() -> ! {
-  let nc = nats.connect("nats://ana:s3cr%25t%40pass@127.0.0.1:54222")?
+  let nc = nats.connect("nats://ana:s3cr%25t%40pass@127.0.0.1:24222")?
   let sub = nc.subscribe("allowed.orders")?
   nc.publish("allowed.orders", "ok")?
   assert_eq(next_text(sub), "ok")
@@ -646,7 +646,7 @@ fn test_a_user_and_password() -> ! {
 }
 
 fn test_a_wrong_password_is_unauthorized() -> ! {
-  match nats.connect("nats://ana:wrong@127.0.0.1:54222") {
+  match nats.connect("nats://ana:wrong@127.0.0.1:24222") {
     ok(_) -> panic("logged in with a wrong password")
     err(e) -> {
       assert_eq(kind_of(e), "Unauthorized")
@@ -657,7 +657,7 @@ fn test_a_wrong_password_is_unauthorized() -> ! {
 }
 
 fn test_what_a_user_may_not_do_is_reported() -> ! {
-  let nc = nats.connect("nats://ana:s3cr%25t%40pass@127.0.0.1:54222")?
+  let nc = nats.connect("nats://ana:s3cr%25t%40pass@127.0.0.1:24222")?
   let events = nc.events()
   nc.publish("forbidden.orders", "no")?
   var said = ""
@@ -680,12 +680,12 @@ fn test_what_a_user_may_not_do_is_reported() -> ! {
 }
 
 fn test_a_token() -> ! {
-  let nc = nats.connect("nats://montreal-token@127.0.0.1:54225")?
+  let nc = nats.connect("nats://montreal-token@127.0.0.1:24225")?
   nc.flush()?
   nc.close()
-  let set = nats.connect("nats://127.0.0.1:54225?token=montreal-token")?
+  let set = nats.connect("nats://127.0.0.1:24225?token=montreal-token")?
   set.close()
-  match nats.connect("nats://127.0.0.1:54225?token=quebec-token") {
+  match nats.connect("nats://127.0.0.1:24225?token=quebec-token") {
     ok(_) -> panic("a wrong token got in")
     err(e) -> assert_eq(kind_of(e), "Unauthorized")
   }
@@ -694,38 +694,38 @@ fn test_a_token() -> ! {
 // ================================================================ TLS
 
 fn test_tls_after_info() -> ! {
-  let nc = nats.connect("tls://localhost:54226?cacertfile=tests/data/ca.pem")?
+  let nc = nats.connect("tls://localhost:24226?cacertfile=tests/data/ca.pem")?
   let subject = fresh("tls")
   let sub = nc.subscribe(subject)?
   nc.publish(subject, "secure")?
   assert_eq(next_text(sub), "secure")
-  assert_eq(nc.connected_url(), "tls://localhost:54226")
+  assert_eq(nc.connected_url(), "tls://localhost:24226")
   nc.close()
 }
 
 fn test_tls_first() -> ! {
-  let nc = nats.connect("nats://localhost:54226?cacertfile=tests/data/ca.pem&tls_first=true")?
+  let nc = nats.connect("nats://localhost:24226?cacertfile=tests/data/ca.pem&tls_first=true")?
   nc.flush()?
-  assert_eq(nc.connected_url(), "tls://localhost:54226")
+  assert_eq(nc.connected_url(), "tls://localhost:24226")
   nc.close()
 }
 
 fn test_a_server_that_requires_tls_gets_it() -> ! {
   // nats:// to a server that requires TLS: upgraded, certificates checked.
-  let nc = nats.connect("nats://localhost:54226?cacertfile=tests/data/ca.pem")?
+  let nc = nats.connect("nats://localhost:24226?cacertfile=tests/data/ca.pem")?
   nc.flush()?
   nc.close()
 }
 
 fn test_an_unknown_certificate_authority_is_refused() -> ! {
-  match nats.connect("tls://localhost:54226?cacertfile=tests/data/stranger-ca.pem") {
+  match nats.connect("tls://localhost:24226?cacertfile=tests/data/stranger-ca.pem") {
     ok(_) -> panic("a server from an unknown authority was trusted")
     err(e) -> assert_eq(e.message.starts_with("nats: TLS: "), true)
   }
 }
 
 fn test_tls_to_a_server_without_it() -> ! {
-  match nats.connect("tls://127.0.0.1:54222") {
+  match nats.connect("tls://127.0.0.1:24222") {
     ok(_) -> panic("TLS to a plain server")
     err(e) -> {
       assert_eq(e.message, "nats: the server doesn't offer TLS")
@@ -735,17 +735,17 @@ fn test_tls_to_a_server_without_it() -> ! {
 }
 
 fn test_a_client_certificate() -> ! {
-  let nc = nats.connect("tls://localhost:54227?cacertfile=tests/data/ca.pem&certfile=tests/data/client.pem&keyfile=tests/data/client.key")?
+  let nc = nats.connect("tls://localhost:24227?cacertfile=tests/data/ca.pem&certfile=tests/data/client.pem&keyfile=tests/data/client.key")?
   nc.flush()?
   nc.close()
-  match nats.connect("tls://localhost:54227?cacertfile=tests/data/ca.pem&connect_timeout=3000") {
+  match nats.connect("tls://localhost:24227?cacertfile=tests/data/ca.pem&connect_timeout=3000") {
     ok(_) -> panic("got in without a certificate")
     err(e) -> assert_eq(kind_of(e), "Unavailable")
   }
 }
 
 fn test_a_client_certificate_needs_tls() -> ! {
-  match nats.connect("nats://127.0.0.1:54222?certfile=tests/data/client.pem&keyfile=tests/data/client.key") {
+  match nats.connect("nats://127.0.0.1:24222?certfile=tests/data/client.pem&keyfile=tests/data/client.key") {
     ok(_) -> panic("a certificate without TLS")
     err(e) -> {
       assert_eq(e.message, "nats: a client certificate needs TLS: use tls://")

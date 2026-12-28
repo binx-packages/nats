@@ -9,7 +9,7 @@ import time
 // ---------------------------------------------------------------- helpers
 
 fn js() -> nats.JetStream {
-  let nc = nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+  let nc = nats.connect("nats://binx:binx-secret@localhost:24222") ?? panic("no server: run ./test.sh")
   nats.jetstream(nc)
 }
 
@@ -343,7 +343,7 @@ fn test_ephemeral_consumers_and_start_points() -> ! {
 }
 
 fn test_pausing_a_consumer() -> ! {
-  let nc = nats.connect("nats://binx:binx-secret@localhost:54222")?
+  let nc = nats.connect("nats://binx:binx-secret@localhost:24222")?
   // Pausing came with NATS 2.11 (the pretend server tests the rest).
   let v = nc.info().version.split(".")
   if (v[0].to_int() ?? 0) == 2 and (v[1].to_int() ?? 0) < 11 {

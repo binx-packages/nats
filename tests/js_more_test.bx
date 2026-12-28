@@ -10,7 +10,7 @@ import time
 // ---------------------------------------------------------------- helpers
 
 fn conn() -> nats.Conn {
-  nats.connect("nats://binx:binx-secret@localhost:54222") ?? panic("no server: run ./test.sh")
+  nats.connect("nats://binx:binx-secret@localhost:24222") ?? panic("no server: run ./test.sh")
 }
 
 fn js() -> nats.JetStream {

@@ -1,15 +1,15 @@
 /*
   NKeys and JWT login (creds files). Run with ./test.sh: real servers in
-  Docker, one where a user logs in by NKey (54228) and one in operator
-  mode (54229), made by tests/data/keys/main.bx.
+  Docker, one where a user logs in by NKey (24228) and one in operator
+  mode (24229), made by tests/data/keys/main.bx.
 */
 
 import crypto
 import fs
 import nats
 
-let NKEY = "nats://127.0.0.1:54228"
-let JWT = "nats://127.0.0.1:54229"
+let NKEY = "nats://127.0.0.1:24228"
+let JWT = "nats://127.0.0.1:24229"
 let ONCE = "max_reconnects=0&retry_on_failed_connect=false"
 
 // Logs in with `settings`, sends a message to itself, and gives it back.
@@ -77,7 +77,7 @@ fn test_the_wrong_seed_is_refused() {
 
 fn test_a_server_without_a_nonce() {
   // The token server asks for no signature: the key goes without one.
-  assert_eq(round_trip("nats://montreal-token@127.0.0.1:54225", "nkey_seed_file=tests/data/user.nk") ?? "failed", "order 42")
+  assert_eq(round_trip("nats://montreal-token@127.0.0.1:24225", "nkey_seed_file=tests/data/user.nk") ?? "failed", "order 42")
 }
 
 // ================================================================ wrong files and settings

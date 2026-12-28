@@ -4,7 +4,7 @@ import nats
 import time
 
 fn js() -> nats.JetStream {
-  nats.jetstream(nats.connect("nats://localhost:54222") ?? panic("no server: run ./test.sh"))
+  nats.jetstream(nats.connect("nats://localhost:24222") ?? panic("no server: run ./test.sh"))
 }
 
 fn fresh(j: nats.JetStream, name: String, subjects: List[String]) -> ! {
