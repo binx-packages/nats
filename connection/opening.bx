@@ -7,7 +7,7 @@ import math
 import net
 import time
 import tls
-import connection.addresses.{Config, Server, unquote}
+import connection.addresses.{Config, Server, unquote, without_login}
 import connection.connections.{Conn}
 import connection.events.{Info}
 import connection.failures.{server_error}
@@ -160,7 +160,7 @@ private fn hello(cfg: Config, first: Link, tcp: net.Conn, s: Server, deadline: I
     at = r.at
     match r.item {
       Pong -> return Linked(link, info, buf.slice(at, buf.len()))
-      Err(text) -> return server_error(unquote(text))
+      Err(text) -> return server_error(without_login(unquote(text), cfg))
       _ -> {}
     }
   }

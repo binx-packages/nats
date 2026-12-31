@@ -226,6 +226,43 @@ fn refuses_login(l: net.Listener) {
   c.close()
 }
 
+// It puts all that it was sent into its refusal: at the login, or later.
+fn repeats_login(l: net.Listener, later: Bool) {
+  let c = l.accept() ?? panic("no client")
+  let w = wire(c)
+  w.send(info(",\"auth_required\":true"))
+  let all = w.until("PING").join(" ")
+  if later {
+    w.send("PONG\r\n")
+  }
+  w.send("-ERR 'Authorization Violation for {all}'\r\n")
+  time.sleep(300)
+  c.close()
+}
+
+fn test_a_login_that_the_server_repeats_is_hidden() -> ! {
+  for i, who in ["ana:maple-syrup", "maple-syrup"] {
+    let l = listen(25871 + i)
+    spawn repeats_login(l, false)
+    match nats.connect("nats://{who}@127.0.0.1:{25871 + i}") {
+      ok(_) -> panic("logged in")
+      err(e) -> {
+        let all = "{e.message} {e.fields["server"] ?? ""}"
+        assert(all.contains("[hidden]") and not all.contains("maple"), all)
+      }
+    }
+  }
+
+  // After the login, it goes to who listens to the connection's events.
+  let l = listen(25873)
+  spawn repeats_login(l, true)
+  let c = nats.connect("nats://maple-syrup@127.0.0.1:25873?max_reconnects=0")
+  let events = c.events()
+  let text = next_event(events, "server error")
+  assert(text.contains("[hidden]") and not text.contains("maple"), text)
+  c.close()
+}
+
 fn test_a_login_refused() -> ! {
   let l = listen(25804)
   spawn refuses_login(l)

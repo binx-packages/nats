@@ -3,7 +3,7 @@
   pongs, failures, and the servers of its cluster.
 */
 
-import connection.addresses.{Server, host_port, unquote}
+import connection.addresses.{Server, host_port, unquote, without_login}
 import connection.events.{Event, Info}
 import connection.failures.{as_error}
 import connection.owner.{DRAINS, In, Owner}
@@ -105,7 +105,7 @@ extend Owner {
   }
 
   var fn server_err(self, text: String) {
-    let t = unquote(text)
+    let t = without_login(unquote(text), self.cfg)
     let lower = t.lower()
     // Refusals after the fact: the connection stays.
     if lower.starts_with("permissions violation") or lower.starts_with("invalid subject") or lower.starts_with("invalid queue") {

@@ -238,6 +238,18 @@ fn visible(url: String) -> String {
   url.slice(0, scheme + 3) + "[hidden]@" + url.slice(at + 1, url.len())
 }
 
+// What a server says, without the password or the token of the login: it can repeat
+// what it was sent, and failures end up in logs.
+fn without_login(text: String, cfg: Config) -> String {
+  var out = text
+  for secret in [cfg.password, cfg.token] {
+    if secret.len() > 3 {
+      out = out.replace(secret, "[hidden]")
+    }
+  }
+  out
+}
+
 private fn flag(name: String, value: String) -> Bool! {
   if value == "true" {
     return true
