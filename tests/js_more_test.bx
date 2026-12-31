@@ -159,11 +159,13 @@ fn test_mirrors_sources_republish_and_transforms() -> ! {
   let got = echo.next_within(2_000)? ?? nats.msg("", "none")
   assert_eq(got.text(), "hello")
   assert_eq(j.get_msg("JS_REPUB", 1)?.subject, "js.stored.a")
-  // The copies catch up.
-  var tries = 0
-  while j.stream_info("JS_CANADA")?.state.messages < 6 and tries < 50 {
-    time.sleep(100)
-    tries += 1
+  // The copies catch up, each in its own time.
+  for name, messages in ({"JS_CANADA": 6, "JS_QC_COPY": 2}) {
+    var tries = 0
+    while j.stream_info(name)?.state.messages < messages and tries < 50 {
+      time.sleep(100)
+      tries += 1
+    }
   }
   let copy = j.stream_info("JS_QC_COPY")?
   assert_eq((copy.mirror ?? nats.SourceInfo("none", -1, 0)).name, "JS_QC")
