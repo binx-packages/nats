@@ -8,6 +8,7 @@ import crypto
 import fs
 import nats
 import connection.{addresses}
+import login.nkeys
 
 let NKEY = "nats://127.0.0.1:24228"
 let JWT = "nats://127.0.0.1:24229"
@@ -170,4 +171,9 @@ fn test_text_that_isnt_a_key() {
 
 fn crafted_public(prefix: Int) -> String {
   nats.KeyPair(prefix, crypto.random_bytes(32)).public_key()
+}
+
+// A seed or a key with a letter that no seed has is refused, and stops nothing.
+fn test_a_seed_with_an_accent() {
+  assert_eq(nkeys.base32_decode("SUÉABC"), none)
 }

@@ -153,7 +153,7 @@ private fn base32_decode(text: String) -> Bytes? {
   var bits = 0
   var count = 0
   for i in 0..text.len() {
-    let v = BASE32.find(text.slice(i, i + 1)) ?? -1
+    let v = text.byte(i) < 128 ? BASE32.find(text.slice(i, i + 1)) ?? -1 : -1
     if v < 0 {
       return none
     }
